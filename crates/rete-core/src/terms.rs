@@ -101,13 +101,33 @@ fn closing_quote(t: &TermToken) -> usize {
     let bytes = t.as_bytes();
     let mut i = 1;
     while i < bytes.len() {
-        match bytes[i] {
+        // Skip 8 bytes at a time while none of them is `"` or `\`: a stored
+        // literal can be hundreds of KB long, and a dictionary lookup finds
+        // the closing quote of each literal that it compares.
+        while let Some(w) = bytes.get(i..i + 8) {
+            let w = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+            if has_byte(w, b'"') | has_byte(w, b'\\') != 0 {
+                break;
+            }
+            i += 8;
+        }
+        let Some(&b) = bytes.get(i) else { break };
+        match b {
             b'\\' => i += 2,
             b'"' => break,
             _ => i += 1,
         }
     }
     i.min(t.len())
+}
+
+/// Nonzero when one of the 8 bytes of `w` is `b`.
+#[inline]
+const fn has_byte(w: u64, b: u8) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let x = w ^ (LO * b as u64);
+    x.wrapping_sub(LO) & !x & HI
 }
 
 /// The **lexical value** of a literal term — the text between the quotes with
@@ -323,38 +343,136 @@ pub fn unescape_literal(s: &str) -> String {
         return s.to_string();
     }
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        let unicode = |chars: &mut std::str::Chars, n: usize, out: &mut String| {
-            let hex: String = chars.take(n).collect();
-            match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                Some(ch) => out.push(ch),
-                None => out.push('\u{FFFD}'),
-            }
-        };
-        match chars.next() {
-            Some('t') => out.push('\t'),
-            Some('b') => out.push('\u{08}'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('f') => out.push('\u{0C}'),
-            Some('"') => out.push('"'),
-            Some('\'') => out.push('\''),
-            Some('\\') => out.push('\\'),
-            Some('u') => unicode(&mut chars, 4, &mut out),
-            Some('U') => unicode(&mut chars, 8, &mut out),
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            None => out.push('\\'),
+    out.extend(Unescaped::new(s));
+    out
+}
+
+/// The chars of [`unescape_literal`]`(s)`, decoded one at a time.
+///
+/// A comparison against an unescaped body stops at the first char that
+/// differs, so it reads only the start of a long stored literal. To unescape
+/// the whole body and then compare costs time linear in the body length on
+/// every comparison ([`crate::term_order::Probe::cmp_stored`]).
+pub(crate) struct Unescaped<I> {
+    chars: I,
+    /// The second char of an unknown escape (`\q` gives `\` then `q`).
+    pending: Option<char>,
+}
+
+impl<'a> Unescaped<std::str::Chars<'a>> {
+    pub(crate) fn new(s: &'a str) -> Self {
+        Self::from_chars(s.chars())
+    }
+}
+
+impl<I: Iterator<Item = char>> Unescaped<I> {
+    pub(crate) fn from_chars(chars: I) -> Self {
+        Self {
+            chars,
+            pending: None,
         }
     }
-    out
+
+    /// The char of a `\u` (4 hex digits) or `\U` (8) escape.
+    fn unicode(&mut self, n: usize) -> char {
+        let hex: String = self.chars.by_ref().take(n).collect();
+        u32::from_str_radix(&hex, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .unwrap_or('\u{FFFD}')
+    }
+}
+
+impl<I: Iterator<Item = char>> Iterator for Unescaped<I> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        if let Some(c) = self.pending.take() {
+            return Some(c);
+        }
+        let c = self.chars.next()?;
+        if c != '\\' {
+            return Some(c);
+        }
+        Some(match self.chars.next() {
+            Some('t') => '\t',
+            Some('b') => '\u{08}',
+            Some('n') => '\n',
+            Some('r') => '\r',
+            Some('f') => '\u{0C}',
+            Some('"') => '"',
+            Some('\'') => '\'',
+            Some('\\') => '\\',
+            Some('u') => self.unicode(4),
+            Some('U') => self.unicode(8),
+            Some(other) => {
+                self.pending = Some(other);
+                '\\'
+            }
+            None => '\\',
+        })
+    }
+}
+
+/// The chars of UTF-8 bytes, decoded one at a time.
+///
+/// `str::from_utf8` checks all the bytes before the first char is read. A
+/// comparison that stops at the first char that differs needs only the start
+/// of a long stored literal, so this decoder checks each char when it reads
+/// it. At the first byte sequence that is not UTF-8 it stops and
+/// [`invalid`](Self::invalid) is true.
+pub(crate) struct Utf8Chars<'a> {
+    bytes: &'a [u8],
+    invalid: bool,
+}
+
+impl<'a> Utf8Chars<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            invalid: false,
+        }
+    }
+
+    /// Did the decoder stop at bytes that are not UTF-8?
+    pub(crate) fn invalid(&self) -> bool {
+        self.invalid
+    }
+}
+
+impl Iterator for Utf8Chars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        let &lead = self.bytes.first()?;
+        if lead < 0x80 {
+            self.bytes = &self.bytes[1..];
+            return Some(char::from(lead));
+        }
+        let width = match lead {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => 0,
+        };
+        let c = self
+            .bytes
+            .get(..width)
+            .filter(|_| width > 0)
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .and_then(|s| s.chars().next());
+        match c {
+            Some(c) => {
+                self.bytes = &self.bytes[width..];
+                Some(c)
+            }
+            None => {
+                self.invalid = true;
+                self.bytes = &[];
+                None
+            }
+        }
+    }
 }
 
 /// Rewrite a term token into the **RDF 1.2 triple-term surface** for a text
@@ -417,6 +535,105 @@ fn rewrite_rdf12(token: &TermToken) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The byte loop that `closing_quote` replaced, one byte at a time.
+    fn closing_quote_bytewise(t: &str) -> usize {
+        let bytes = t.as_bytes();
+        let mut i = 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => break,
+                _ => i += 1,
+            }
+        }
+        i.min(t.len())
+    }
+
+    #[test]
+    fn closing_quote_is_the_bytewise_scan() {
+        let fill = "abcdefghij\u{e9}klmnopqrstuvwxyz0123456789";
+        let marks = ["\"", "\\", "\\\"", "\\\\", "\\\\\"", "\\n", "\u{e9}\""];
+        for len in 0..fill.len() {
+            let Some(head) = fill.get(..len) else {
+                continue;
+            };
+            for m in marks {
+                for tail in ["", "\"", "x\"@en", "\\", "\"^^<http://x/d>"] {
+                    let t = format!("\"{head}{m}{head}{tail}");
+                    assert_eq!(closing_quote(&t), closing_quote_bytewise(&t), "{t:?}");
+                }
+            }
+        }
+        for t in ["\"", "\"\"", "\"\\", "\"a\\", "\"aaaaaaaaaaaaaaaa\\"] {
+            assert_eq!(closing_quote(t), closing_quote_bytewise(t), "{t:?}");
+        }
+    }
+
+    /// `unescape_literal` as it was before [`Unescaped`].
+    fn unescape_literal_v078(s: &str) -> String {
+        if !s.contains('\\') {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            let unicode = |chars: &mut std::str::Chars, n: usize, out: &mut String| {
+                let hex: String = chars.take(n).collect();
+                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    Some(ch) => out.push(ch),
+                    None => out.push('\u{FFFD}'),
+                }
+            };
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('b') => out.push('\u{08}'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('f') => out.push('\u{0C}'),
+                Some('"') => out.push('"'),
+                Some('\'') => out.push('\''),
+                Some('\\') => out.push('\\'),
+                Some('u') => unicode(&mut chars, 4, &mut out),
+                Some('U') => unicode(&mut chars, 8, &mut out),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn unescaped_chars_are_unescape_literal_of_0_7_8() {
+        for s in [
+            "",
+            "a",
+            "a\\nb",
+            "\\",
+            "a\\",
+            "\\q",
+            "\\\\q",
+            "\\u0041",
+            "\\u004",
+            "\\u",
+            "\\uZZZZ",
+            "\\u+041",
+            "\\U0001F600x",
+            "\\UFFFFFFFF",
+            "\\t\\b\\r\\f\\\"\\'",
+        ] {
+            let old = unescape_literal_v078(s);
+            assert_eq!(Unescaped::new(s).collect::<String>(), old, "{s:?}");
+            assert_eq!(unescape_literal(s), old, "{s:?}");
+        }
+    }
 
     // --- the RDF 1.2 writer surface ----------------------------------------
 

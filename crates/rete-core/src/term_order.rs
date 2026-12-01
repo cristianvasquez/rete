@@ -167,6 +167,68 @@ fn text_cmp(a: &[u8], b: &[u8]) -> Ordering {
         .then_with(|| a.cmp(b))
 }
 
+/// [`crate::terms::literal_parts`] of a stored literal token, found from the
+/// end of the token when the suffix allows it.
+///
+/// `literal_parts` reads the token from the opening quote to the closing
+/// quote. A stored literal can be hundreds of KB long, and a lookup reads a few
+/// dozen of them, so that scan made the lookup of a computed string cost time
+/// in proportion to the length of its stored neighbours. Ingest writes a
+/// literal as `"body"` and one suffix: nothing, `@tag` (`[A-Za-z0-9-]`), or
+/// `^^<iri>`, never `^^<…XMLSchema#string>`. The body holds `"` only as `\"`,
+/// and a tag holds no `"`. For such a token the closing quote is the last
+/// unescaped `"`, so only the suffix is read. Any other token takes the
+/// forward scan. The body stays bytes: [`Probe::cmp_stored`] decodes only as
+/// much of it as the comparison needs.
+///
+/// The result is the same as `literal_parts` for every token that ingest
+/// writes. It can differ for a token with an unescaped `"` in the body (as in
+/// `"a"@en"^^<x>`), and the body of a text literal is not checked for UTF-8.
+/// No ingest path writes such tokens.
+fn stored_literal_parts(b: &[u8]) -> Option<(&[u8], &str)> {
+    let fast = b.iter().rposition(|&c| c == b'"').filter(|&close| {
+        if close == 0 {
+            return false;
+        }
+        let suffix = &b[close + 1..];
+        let shape = match suffix.first() {
+            None => true,
+            Some(b'@') => suffix[1..]
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || *c == b'-'),
+            Some(_) => {
+                suffix.starts_with(b"^^<")
+                    && suffix.ends_with(b">")
+                    && suffix != XSD_STRING_SUFFIX.as_bytes()
+            }
+        };
+        // An odd run of `\` before the quote escapes it.
+        let run = b[1..close]
+            .iter()
+            .rev()
+            .take_while(|&&c| c == b'\\')
+            .count();
+        shape && run % 2 == 0
+    });
+    match fast {
+        Some(close) => Some((&b[1..close], std::str::from_utf8(&b[close + 1..]).ok()?)),
+        None => literal_parts_exact(b),
+    }
+}
+
+/// [`crate::terms::literal_parts`] of a token that is UTF-8, the body as bytes.
+fn literal_parts_exact(b: &[u8]) -> Option<(&[u8], &str)> {
+    let (body, suffix) = crate::terms::literal_parts(std::str::from_utf8(b).ok()?)?;
+    Some((body.as_bytes(), suffix))
+}
+
+/// The parts of a literal in the text group, `None` for any other token.
+fn text_parts<'a>(parts: Option<(&'a [u8], &'a str)>) -> Option<(&'a [u8], &'a str)> {
+    parts.filter(|(_, suffix)| {
+        suffix.is_empty() || suffix.starts_with('@') || *suffix == XSD_STRING_SUFFIX
+    })
+}
+
 /// A term being looked up in a section, read once: its group and, for a text
 /// literal, the parts its order is made of.
 ///
@@ -200,7 +262,7 @@ impl Probe<'_> {
         // The stored token's group. Only a literal against a literal has to
         // be read to its closing quote: text and typed literals are
         // neighbours, and every other group shows in the first bytes.
-        let mut parts: Option<(&str, &str)> = None;
+        let mut parts: Option<(&[u8], &str)> = None;
         let ga = match a[0] {
             b'<' => {
                 if a.starts_with(b"<<") && a.ends_with(b">>") {
@@ -217,16 +279,18 @@ impl Probe<'_> {
                 if self.group > G_TYPED {
                     return Ordering::Less;
                 }
-                match std::str::from_utf8(a).ok().map(crate::terms::literal_parts) {
-                    Some(Some((body, suffix)))
-                        if suffix.is_empty()
-                            || suffix.starts_with('@')
-                            || suffix == XSD_STRING_SUFFIX =>
-                    {
-                        parts = Some((body, suffix));
-                        G_TEXT
-                    }
-                    _ => G_TYPED,
+                // Read from the end of the token. When that puts the token in
+                // the other group than the probe, the group is the result, so
+                // read the token from its start, which is exact for any token.
+                parts = text_parts(stored_literal_parts(a));
+                let from_end = if parts.is_some() { G_TEXT } else { G_TYPED };
+                if from_end != self.group {
+                    parts = text_parts(literal_parts_exact(a));
+                }
+                if parts.is_some() {
+                    G_TEXT
+                } else {
+                    G_TYPED
                 }
             }
             _ => G_TYPED,
@@ -236,16 +300,25 @@ impl Probe<'_> {
         }
         match (ga, parts, &self.text) {
             (G_IRI, _, _) => iri_text(a).cmp(iri_text(b)).then_with(|| a.cmp(b)),
-            (G_TEXT, Some((ba, xa)), Some((lex, rank, tag))) => lexical(ba)
-                .as_ref()
-                .cmp(lex.as_ref())
-                .then_with(|| datatype_rank(xa).cmp(rank))
-                .then_with(|| {
-                    let ta = xa.strip_prefix('@').unwrap_or("").bytes();
-                    ta.map(|c| c.to_ascii_lowercase())
-                        .cmp(tag.bytes().map(|c| c.to_ascii_lowercase()))
-                })
-                .then_with(|| a.cmp(b)),
+            // The stored body is unescaped only as far as the first char that
+            // differs: a stored literal can be large (hundreds of KB), and a
+            // lookup compares the probe with a few dozen of them.
+            (G_TEXT, Some((ba, xa)), Some((lex, rank, tag))) => {
+                let mut body = crate::terms::Utf8Chars::new(ba);
+                let lexical = crate::terms::Unescaped::from_chars(&mut body).cmp(lex.chars());
+                // A token that is not UTF-8 is in the typed group.
+                if body.invalid() {
+                    return G_TYPED.cmp(&self.group);
+                }
+                lexical
+                    .then_with(|| datatype_rank(xa).cmp(rank))
+                    .then_with(|| {
+                        let ta = xa.strip_prefix('@').unwrap_or("").bytes();
+                        ta.map(|c| c.to_ascii_lowercase())
+                            .cmp(tag.bytes().map(|c| c.to_ascii_lowercase()))
+                    })
+                    .then_with(|| a.cmp(b))
+            }
             _ => a.cmp(b),
         }
     }
@@ -570,7 +643,9 @@ mod tests {
 
     /// A probe is the order: `probe(b).cmp_stored(a)` is `cmp(a, b)` for every
     /// pair, in both orders, over well-formed and malformed tokens alike (a
-    /// file is searched with one and was sorted with the other).
+    /// file is searched with one and was sorted with the other). The exception
+    /// is the `outside` tokens, which no ingest path writes: against them a
+    /// probe only finds the equal token.
     #[test]
     fn a_probe_compares_as_the_order_does() {
         let mut tokens: Vec<Vec<u8>> = [
@@ -599,6 +674,35 @@ mod tests {
             "\"a\\nb\"",
             "\"a\\\\\"",
             "\"A\"",
+            // Escapes: the stored body is unescaped one char at a time.
+            "\"aA\"",
+            "\"a\\u0041\"",
+            "\"a\\U00000041\"",
+            "\"a\\u0041b\"",
+            "\"a\\U0001F600\"",
+            "\"a\u{1F600}\"",
+            "\"a\\u+041\"",
+            "\"a\\u12\"",
+            "\"a\\uZZZZ\"",
+            "\"a\\q\"",
+            "\"a\\\\q\"",
+            "\"a\\tb\"",
+            "\"a\tb\"",
+            "\"a\\",
+            "\"a\\u",
+            "\"a\\\"\"@en",
+            "\"a\\nb\\nc\"^^<http://www.w3.org/2001/XMLSchema#string>",
+            // Suffixes that the read from the end of the token refuses.
+            "\"a\"@",
+            "\"a\"@en-",
+            "\"a\"^^<>",
+            "\"a\"^^<x\"b>",
+            "\"a\"^^<x\"^^<http://www.w3.org/2001/XMLSchema#string>",
+            "\"a\"^^<x\"@en>",
+            "\"a\\\"",
+            "\"a\\\\\\\"",
+            "\"a\\\\\"@en",
+            "\"a\"@en>",
             "\"\u{e9}t\u{e9}\"",
             "\"\u{e9}t\u{e9}\"@fr",
             "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>",
@@ -615,10 +719,21 @@ mod tests {
         .map(|t| t.as_bytes().to_vec())
         .collect();
         // Not UTF-8, in each kind of token.
-        tokens.push(b"\"\xff\"".to_vec());
         tokens.push(b"\"a\"@\xff".to_vec());
+        tokens.push(b"\"a\"^^<http://x/\xff>".to_vec());
         tokens.push(b"<http://x/\xff>".to_vec());
         tokens.push(vec![0xff, 0xfe]);
+        // Tokens that no ingest path writes, which a stored token is read from
+        // its end as (`stored_literal_parts`): a text literal whose body is not
+        // UTF-8, and a body with an unescaped `"`. Against these the probe
+        // only has to find the token itself, and not panic.
+        let outside: Vec<Vec<u8>> = vec![
+            b"\"\xff\"".to_vec(),
+            b"\"a\xff\"".to_vec(),
+            b"\"a\xff\"@en".to_vec(),
+            b"\"a\"@en\"^^<http://x/d>".to_vec(),
+            b"\"a\"b\"".to_vec(),
+        ];
         for order in [TermOrder::Bytewise, TermOrder::Sparql] {
             for b in &tokens {
                 let probe = order.probe(b);
@@ -632,6 +747,76 @@ mod tests {
                     );
                 }
             }
+            for b in tokens.iter().chain(&outside) {
+                let probe = order.probe(b);
+                for a in tokens.iter().chain(&outside) {
+                    assert_eq!(
+                        probe.cmp_stored(a) == Ordering::Equal,
+                        a == b,
+                        "{order:?}: {:?} against {:?}",
+                        String::from_utf8_lossy(a),
+                        String::from_utf8_lossy(b)
+                    );
+                }
+            }
+        }
+    }
+
+    /// The read from the end of the token gives the parts that the read from
+    /// the start gives, for the literals that ingest writes.
+    #[test]
+    fn a_stored_literal_is_read_from_its_end_as_from_its_start() {
+        let long = format!("\"2 pages {}\"", "line of text\\n".repeat(400));
+        let tokens = [
+            "\"\"",
+            "\"a\"",
+            "\"a\"@en",
+            "\"a\"@en-GB",
+            "\"a\\\"b\"",
+            "\"a\\\\\"",
+            "\"a\\\\\"@en",
+            "\"a\\\"\"@en",
+            "\"\u{e9}t\u{e9}\"@fr",
+            "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+            "\"a\"^^<http://x/\u{e9}>",
+            long.as_str(),
+        ];
+        for t in tokens {
+            let (body, suffix) = crate::terms::literal_parts(t).unwrap();
+            assert_eq!(
+                stored_literal_parts(t.as_bytes()),
+                Some((body.as_bytes(), suffix)),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn utf8_chars_decode_as_str_chars_and_stop_at_bad_bytes() {
+        use crate::terms::Utf8Chars;
+        for s in [
+            "",
+            "abc",
+            "\u{e9}t\u{e9}",
+            "a\u{1F600}b",
+            "\u{FFFD}\u{10FFFF}",
+        ] {
+            let mut it = Utf8Chars::new(s.as_bytes());
+            assert!(it.by_ref().eq(s.chars()), "{s}");
+            assert!(!it.invalid());
+        }
+        for (bytes, before) in [
+            (&b"ab\xffc"[..], "ab"),
+            (b"a\xc3", "a"),
+            (b"a\xc0\x80", "a"),
+            (b"a\xed\xa0\x80", "a"),
+            (b"\xf5\x80\x80\x80", ""),
+            (b"\x80", ""),
+        ] {
+            let mut it = Utf8Chars::new(bytes);
+            let got: String = it.by_ref().collect();
+            assert_eq!(got, before, "{bytes:?}");
+            assert!(it.invalid(), "{bytes:?}");
         }
     }
 
