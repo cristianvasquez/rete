@@ -325,9 +325,15 @@ pub(super) fn eval_path(
                 }
             }
         }
-        // Both unbound: enumerate from every node (inherently expensive).
+        // Both unbound. A path that matches a zero-length path relates every
+        // node to itself, so it starts from every node. Any other path starts
+        // only from the nodes that can take its first step.
         (PatternTerm::Var(_), PatternTerm::Var(_)) => {
-            for start in 0..dict.node_count() {
+            let starts: Vec<u32> = match (matches_zero_length(ast), first_steps(ctx, index, ast)) {
+                (false, Some(nodes)) => nodes.into_iter().collect(),
+                _ => (0..dict.node_count()).collect(),
+            };
+            for start in starts {
                 for (e, n) in reach_counted(ctx, index, ast, start, &mut cache) {
                     if let Some(b) = bind_pair(ctx, subj, obj, start, e) {
                         push_n(&mut out, b, n);
@@ -341,6 +347,59 @@ pub(super) fn eval_path(
     // multiplicities (see `reach_counted`), which SPARQL keeps.
     out.sort();
     out
+}
+
+/// The nodes from which `ast` can take one or more steps: every start node of
+/// a solution of length 1 or more is in this set. `None` when the set is not
+/// computed (a negated property set), which means every node.
+///
+/// A predicate step gives the subjects of its triples (the objects when
+/// reversed), from one read of the predicate. With both endpoints unbound,
+/// [`eval_path`] searched from every node of the dictionary: `?a <p>+ ?b`
+/// took time in proportion to the size of the file, not to the triples of
+/// `<p>`. The set can be larger than needed (a start that is in it can reach
+/// nothing), never smaller.
+fn first_steps(
+    ctx: &Ctx,
+    index: &GraphIndex,
+    ast: &PathAst,
+) -> Option<std::collections::BTreeSet<u32>> {
+    match ast {
+        PathAst::Pred(p, rev) => {
+            let dict = ctx.rete.dictionary();
+            let Some(pid) = dict.predicate_id(p) else {
+                return Some(Default::default());
+            };
+            Some(
+                index
+                    .match_pattern((None, Some(pid), None))
+                    .into_iter()
+                    .map(|(s, _p, o)| {
+                        if *rev {
+                            dict.object_node(o)
+                        } else {
+                            dict.subject_node(s)
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        PathAst::NegatedSet(..) => None,
+        PathAst::Alt(a, b) => {
+            let mut nodes = first_steps(ctx, index, a)?;
+            nodes.extend(first_steps(ctx, index, b)?);
+            Some(nodes)
+        }
+        // A step of `a/b` starts in `a`, or in `b` when `a` matches zero steps.
+        PathAst::Seq(a, b) => {
+            let mut nodes = first_steps(ctx, index, a)?;
+            if matches_zero_length(a) {
+                nodes.extend(first_steps(ctx, index, b)?);
+            }
+            Some(nodes)
+        }
+        PathAst::Rep(inner, _) => first_steps(ctx, index, inner),
+    }
 }
 
 /// Push `n` copies of `row`.
@@ -545,6 +604,66 @@ mod tests {
         );
         assert!(
             bind_self_const(&ctx, &PatternTerm::Var("missing".into()), &x, "<absent>").is_none()
+        );
+    }
+
+    /// With both endpoints unbound, the search from the first-step nodes
+    /// gives the rows of a search from every node.
+    #[test]
+    fn unbound_paths_start_from_first_steps_with_the_rows_of_every_node() {
+        let rete = fixture();
+        let ctx = context(&rete);
+        let index = rete.default_index();
+        let x = PatternTerm::Var("x".into());
+        let y = PatternTerm::Var("y".into());
+        let rep = |a: PathAst, r: Rep| PathAst::Rep(Box::new(a), r);
+        let seq = |a: PathAst, b: PathAst| PathAst::Seq(Box::new(a), Box::new(b));
+        let alt = |a: PathAst, b: PathAst| PathAst::Alt(Box::new(a), Box::new(b));
+        let inv = |n: &str| PathAst::Pred(n.to_string(), true);
+        let paths = [
+            pred("<p>"),
+            pred("<absent>"),
+            inv("<p>"),
+            rep(pred("<p>"), Rep::OneOrMore),
+            rep(inv("<p>"), Rep::OneOrMore),
+            rep(pred("<absent>"), Rep::OneOrMore),
+            rep(pred("<p>"), Rep::ZeroOrMore),
+            rep(pred("<p>"), Rep::ZeroOrOne),
+            rep(pred("<p>"), Rep::One),
+            seq(pred("<r>"), pred("<p>")),
+            seq(rep(pred("<r>"), Rep::ZeroOrMore), pred("<q>")),
+            seq(
+                rep(pred("<r>"), Rep::ZeroOrOne),
+                rep(pred("<q>"), Rep::OneOrMore),
+            ),
+            seq(pred("<q>"), inv("<p>")),
+            alt(pred("<q>"), pred("<r>")),
+            alt(pred("<absent>"), inv("<q>")),
+            rep(alt(pred("<q>"), pred("<r>")), Rep::OneOrMore),
+            rep(seq(pred("<p>"), pred("<p>")), Rep::OneOrMore),
+            PathAst::NegatedSet(vec!["<p>".into()], false),
+            rep(
+                PathAst::NegatedSet(vec!["<p>".into()], false),
+                Rep::OneOrMore,
+            ),
+        ];
+        let dict = rete.dictionary();
+        for ast in &paths {
+            let mut cache = AdjCache::new();
+            let mut every = Vec::new();
+            for start in 0..dict.node_count() {
+                for (e, n) in reach_counted(&ctx, index, ast, start, &mut cache) {
+                    if let Some(b) = bind_pair(&ctx, &x, &y, start, e) {
+                        push_n(&mut every, b, n);
+                    }
+                }
+            }
+            every.sort();
+            assert_eq!(eval_path(&ctx, index, &x, ast, &y), every, "{ast:?}");
+        }
+        assert_eq!(
+            first_steps(&ctx, index, &rep(pred("<p>"), Rep::OneOrMore)).map(|s| s.len()),
+            Some(3)
         );
     }
 
