@@ -15,7 +15,7 @@ use super::{reverse, PathAst, Rep};
 /// it never materializes a predicate's **whole** adjacency — a full predicate
 /// scan over a planet-scale graph (e.g. every `geo:asWKT`) buries a 32-bit WASM
 /// heap and was the cause of an intermittent `RuntimeError: unreachable`.
-type AdjCache = std::collections::HashMap<(String, bool, u32), Vec<u32>>;
+pub(super) type AdjCache = std::collections::HashMap<(String, bool, u32), Vec<u32>>;
 
 /// Successor nodes of `start` along a single predicate — a **targeted** routed
 /// read of just this node's edges (forward: `start` as subject; reverse: `start`
@@ -277,8 +277,21 @@ pub(super) fn eval_path(
     ast: &PathAst,
     obj: &PatternTerm,
 ) -> Vec<Row> {
+    eval_path_cached(ctx, index, subj, ast, obj, &mut AdjCache::new())
+}
+
+/// [`eval_path`] with the successor cache given by the caller, so that several
+/// evaluations of one path (one for each row of a correlated join) read the
+/// edges of a node once.
+pub(super) fn eval_path_cached(
+    ctx: &Ctx,
+    index: &GraphIndex,
+    subj: &PatternTerm,
+    ast: &PathAst,
+    obj: &PatternTerm,
+    cache: &mut AdjCache,
+) -> Vec<Row> {
     let dict = ctx.rete.dictionary();
-    let mut cache = AdjCache::new();
     let mut out = Vec::new();
 
     match (subj, obj) {
@@ -297,7 +310,7 @@ pub(super) fn eval_path(
                 PatternTerm::Const(o) => Some(dict.node_of_term(o)),
                 _ => None,
             };
-            for (e, n) in reach_counted(ctx, index, ast, sn, &mut cache) {
+            for (e, n) in reach_counted(ctx, index, ast, sn, cache) {
                 if let Some(on) = obj_node {
                     if on != Some(e) {
                         continue;
@@ -319,7 +332,7 @@ pub(super) fn eval_path(
                 return out;
             };
             let rev = reverse(ast.clone());
-            for (s, n) in reach_counted(ctx, index, &rev, on, &mut cache) {
+            for (s, n) in reach_counted(ctx, index, &rev, on, cache) {
                 if let Some(b) = bind_pair(ctx, subj, obj, s, on) {
                     push_n(&mut out, b, n);
                 }
@@ -334,7 +347,7 @@ pub(super) fn eval_path(
                 _ => (0..dict.node_count()).collect(),
             };
             for start in starts {
-                for (e, n) in reach_counted(ctx, index, ast, start, &mut cache) {
+                for (e, n) in reach_counted(ctx, index, ast, start, cache) {
                     if let Some(b) = bind_pair(ctx, subj, obj, start, e) {
                         push_n(&mut out, b, n);
                     }
@@ -605,6 +618,40 @@ mod tests {
         assert!(
             bind_self_const(&ctx, &PatternTerm::Var("missing".into()), &x, "<absent>").is_none()
         );
+    }
+
+    /// A join drives a path from the rows of the other side only when that
+    /// changes the walk. With a constant subject each row would walk the same
+    /// closure again (journal cards: 923 walks, 41 s), so the path is
+    /// evaluated once.
+    #[test]
+    fn a_path_with_a_constant_subject_is_not_driven_per_row() {
+        use crate::bgp::TriplePattern;
+        use crate::sparql::eval::path_endpoint_bound;
+        use crate::sparql::Plan;
+        let rete = fixture();
+        let ctx = context(&rete);
+        let x = PatternTerm::Var("x".into());
+        let y = PatternTerm::Var("y".into());
+        let a = PatternTerm::Const("<A>".into());
+        let binds_y = Plan::Bgp(vec![TriplePattern {
+            s: y.clone(),
+            p: PatternTerm::Const("<q>".into()),
+            o: PatternTerm::Var("z".into()),
+        }]);
+        let binds_x = Plan::Bgp(vec![TriplePattern {
+            s: x.clone(),
+            p: PatternTerm::Const("<q>".into()),
+            o: PatternTerm::Var("z".into()),
+        }]);
+        // `<A> <p>+ ?y` joined with a side that binds ?y: evaluated once.
+        assert!(!path_endpoint_bound(&ctx, &binds_y, &a, &y));
+        // `?x <p>+ <A>` joined with a side that binds ?x: a forward walk from
+        // each ?x replaces the backward walk from <A>.
+        assert!(path_endpoint_bound(&ctx, &binds_x, &x, &a));
+        // `?x <p>+ ?y`: driven from either bound end.
+        assert!(path_endpoint_bound(&ctx, &binds_y, &x, &y));
+        assert!(path_endpoint_bound(&ctx, &binds_x, &x, &y));
     }
 
     /// With both endpoints unbound, the search from the first-step nodes

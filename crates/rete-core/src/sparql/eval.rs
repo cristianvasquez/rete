@@ -12,7 +12,7 @@
 
 use super::aggregate::aggregate;
 use super::expr::SortKey;
-use super::path::{eval_path, matches_zero_length};
+use super::path::{eval_path, eval_path_cached, matches_zero_length, AdjCache};
 use super::*;
 use crate::bgp::{
     bgp_exists, collect_pattern_slots, eval_bgp_rows, row_to_binding, BgpSolutions, Binding,
@@ -3000,6 +3000,12 @@ pub(super) fn path_endpoint_bound(
     s: &PatternTerm,
     o: &PatternTerm,
 ) -> bool {
+    // A constant subject: `eval_path` walks forward from it whatever the
+    // object is, so a join that fixed the object for each row would walk the
+    // same closure once per row. Evaluated once and hash-joined instead.
+    if matches!(s, PatternTerm::Const(_)) {
+        return false;
+    }
     let cb = certain_bound(ctx, other, ctx.slots.len());
     [s, o].into_iter().any(|t| match t {
         PatternTerm::Var(v) => ctx.slots.slot(v).is_some_and(|i| cb[i]),
@@ -3070,6 +3076,9 @@ fn correlated_path_join<'q>(
     optional: bool,
     cond: Option<&'q FExpr>,
 ) -> RowIter<'q> {
+    // One successor cache for all rows: the walks of different rows share
+    // most of their edges, and each edge is then read once.
+    let mut adj = AdjCache::new();
     Box::new(eval_plan_iter(ctx, index, nf, bound).flat_map(move |lrow| {
         let (s2, o2) = (
             fix_endpoint(ctx, subj, &lrow),
@@ -3085,7 +3094,7 @@ fn correlated_path_join<'q>(
         let paths = if phantom {
             Vec::new()
         } else {
-            eval_path(ctx, index, &s2, spec, &o2)
+            eval_path_cached(ctx, index, &s2, spec, &o2, &mut adj)
         };
         for pr in paths {
             if let Some(m) = merge_rows(&lrow, &pr) {

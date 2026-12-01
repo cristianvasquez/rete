@@ -1560,3 +1560,76 @@ fn comparisons_follow_the_operand_datatypes() {
     .1;
     assert_eq!(sum[0]["s"], typed("3.5", "decimal"));
 }
+
+/// A chain `n0 <- n1 <- … <- n{N-1}` of `ex:prev` edges, each node with an
+/// `ex:start` value.
+fn prev_chain(n: usize) -> Vec<u8> {
+    let t: Vec<(String, String, String)> = (0..n)
+        .flat_map(|i| {
+            let node = iri(&format!("n{i}"));
+            let mut v = vec![(node.clone(), iri("start"), format!("\"{i}\""))];
+            if i > 0 {
+                v.push((node, iri("prev"), iri(&format!("n{}", i - 1))));
+            }
+            v
+        })
+        .collect();
+    let refs: Vec<(&str, &str, &str)> = t
+        .iter()
+        .map(|(s, p, o)| (s.as_str(), p.as_str(), o.as_str()))
+        .collect();
+    build(&refs)
+}
+
+/// A path with a constant endpoint joined with a pattern on its other end
+/// gives the rows of the same path in a subquery, and is evaluated once, not
+/// once for each row of the pattern. Before, `ex:nLast ex:prev+ ?p . ?p
+/// ex:start ?s` walked the whole chain for each `ex:start` row (journal
+/// cards, 923 rows: 41 s against 50 ms for the subquery form).
+#[test]
+fn path_with_constant_endpoint_joined_is_evaluated_once() {
+    const N: usize = 600;
+    let rete = Rete::open(&prev_chain(N)).unwrap();
+    let last = format!("ex:n{}", N - 1);
+    let rows = |q: &str| {
+        let t0 = std::time::Instant::now();
+        let (_, sols) = eval_sparql(&rete, &format!("{PREFIX}{q}")).unwrap();
+        let mut v: Vec<String> = sols
+            .iter()
+            .map(|b| {
+                let mut kv: Vec<String> = b.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                kv.sort();
+                kv.join(" ")
+            })
+            .collect();
+        v.sort();
+        (v, t0.elapsed())
+    };
+    for op in ["+", "*"] {
+        let (sub, t_sub) =
+            rows(&format!("SELECT ?p ?s WHERE {{ {{ SELECT DISTINCT ?p WHERE {{ {last} ex:prev{op} ?p }} }} ?p ex:start ?s }}"));
+        assert_eq!(sub.len(), if op == "+" { N - 1 } else { N });
+        for q in [
+            format!("SELECT ?p ?s WHERE {{ {last} ex:prev{op} ?p . ?p ex:start ?s }}"),
+            format!("SELECT ?p ?s WHERE {{ ?p ex:start ?s . {last} ex:prev{op} ?p }}"),
+        ] {
+            let (join, t_join) = rows(&q);
+            assert_eq!(join, sub, "{q}");
+            // Once per row would be N walks of N nodes.
+            assert!(
+                t_join < t_sub * 20 + std::time::Duration::from_millis(200),
+                "{q}: {t_join:?} vs {t_sub:?}"
+            );
+        }
+        // A bound object: the walks of the rows share their edge reads.
+        let (sub, _) =
+            rows(&format!("SELECT ?c ?s WHERE {{ {{ SELECT DISTINCT ?c WHERE {{ ?c ex:prev{op} ex:n0 }} }} ?c ex:start ?s }}"));
+        let q = format!("SELECT ?c ?s WHERE {{ ?c ex:start ?s . ?c ex:prev{op} ex:n0 }}");
+        assert_eq!(rows(&q).0, sub, "{q}");
+    }
+    // OPTIONAL keeps every left row.
+    let (opt, _) = rows(&format!(
+        "SELECT ?c ?s WHERE {{ ?c ex:start ?s OPTIONAL {{ {last} ex:prev+ ?c }} }}"
+    ));
+    assert_eq!(opt.len(), N);
+}
