@@ -230,14 +230,30 @@ enum Command {
         )]
         text_index_exclude: Vec<String>,
         /// Build a **label index** (a LABEL_INDEX section, kind 8): the display
-        /// label of every labelled subject — `rdfs:label`, `skos:prefLabel`/
-        /// `altLabel`, `foaf:name`, `dc`/`dcterms:title`, `schema:name`, and
-        /// for people with only given/family names `"family, given"` — sorted
-        /// for `rete search <prefix>`. No cap; a remote prefix search reads a
-        /// few small ranges. Works with `--no-pyramid` and `--memory-budget-mb`.
-        /// Off by default: without it the file has no label index at all.
+        /// label of every labelled subject of the **default graph** (add
+        /// `--label-index-graphs all` for the named graphs) — `rdfs:label`,
+        /// `skos:prefLabel`/`altLabel`, `foaf:name`, `dc`/`dcterms:title`,
+        /// `schema:name`, and for people with only given/family names
+        /// `"family, given"` — sorted for `rete search <prefix>`. No cap; a
+        /// remote prefix search reads a few small ranges. Works with
+        /// `--no-pyramid` and `--memory-budget-mb`. Off by default: without it
+        /// the file has no label index at all. When no subject has a label, no
+        /// section is written and the build says so.
         #[arg(long = "label-index")]
         label_index: bool,
+        /// Which graphs the label index reads: `default` — the default graph
+        /// only — or `all`, the default graph and every named graph (a TriG
+        /// dump with all its data in named graphs gets a label index). A
+        /// subject labelled in several graphs is one entry per label; the
+        /// index does not record the graph. Requires `--label-index`.
+        #[arg(
+            long = "label-index-graphs",
+            value_name = "SCOPE",
+            value_parser = ["default", "all"],
+            default_value = "default",
+            requires = "label_index"
+        )]
+        label_index_graphs: String,
         /// Leave out the **SCHEMA section** (kind 9) — the class hierarchy,
         /// level rollups, coherence axioms, the planner's `query_stats` and the
         /// characteristic sets, written by every build by default (a few
@@ -1748,6 +1764,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             text_index_include,
             text_index_exclude,
             label_index,
+            label_index_graphs,
             no_schema,
             type_predicate,
             card,
@@ -1776,6 +1793,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             let _progress = progress.start("build")?;
             let sections = commands::build::BuildSections {
                 label_index,
+                label_index_named: label_index && label_index_graphs == "all",
                 schema: !no_schema,
                 derive_iris: !no_derive_iris,
             };

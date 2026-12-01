@@ -21,6 +21,8 @@ use rete_core::{IntoTextIndex, TextIndexScope};
 pub(crate) struct BuildSections {
     /// `--label-index`.
     pub label_index: bool,
+    /// `--label-index-graphs all`: the label index reads the named graphs too.
+    pub label_index_named: bool,
     /// Not `--no-schema`.
     pub schema: bool,
     /// Not `--no-derive-iris`: look for IRIs the file spells out itself.
@@ -41,6 +43,7 @@ impl Default for BuildSections {
     fn default() -> Self {
         BuildSections {
             label_index: false,
+            label_index_named: false,
             schema: true,
             derive_iris: true,
         }
@@ -69,6 +72,7 @@ impl BuildSections {
             graph_layout: graphs,
             pyramid_layout: rete_core::PyramidLayout::CommunityOnly,
             label_index: self.label_index,
+            label_index_named: self.label_index_named,
             schema: self.schema,
         }
     }
@@ -159,6 +163,8 @@ impl RecordFlags<'_> {
             format: self.format.map(str::to_string),
             no_pyramid: self.no_pyramid,
             label_index: self.sections.label_index,
+            label_index_graphs: (self.sections.label_index && self.sections.label_index_named)
+                .then(|| "all".to_string()),
             no_schema: !self.sections.schema,
             materialize: self.materialize,
             reason: self.reason,
@@ -822,6 +828,7 @@ pub(crate) fn build(
         )?;
         progress::finish(stats.statements as u64, output);
         print_build_summary(output, &stats, len);
+        warn_if_no_label_index(output, sections, &stats);
         crate::commands::iri_report::warn_after_build(&audit.report);
         return Ok(());
     }
@@ -942,6 +949,7 @@ pub(crate) fn build(
     )?;
     progress::finish(stats.statements as u64, output);
     print_build_summary(output, &stats, len);
+    warn_if_no_label_index(output, sections, &stats);
     crate::commands::iri_report::warn_after_build(&audit.report);
     Ok(())
 }
@@ -1272,6 +1280,7 @@ pub(crate) fn build_external_cmd(
             build_info: Vec::new(),
             perms,
             label_index: sections.label_index,
+            label_index_named: sections.label_index_named,
             schema: sections.schema,
             type_override: type_predicate.map(str::to_string),
             text_index,
@@ -1292,6 +1301,7 @@ pub(crate) fn build_external_cmd(
     let byte_len = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0) as usize;
     progress::finish(stats.statements as u64, output);
     print_build_summary(output, &stats, byte_len);
+    warn_if_no_label_index(output, sections, &stats);
     crate::commands::iri_report::warn_after_build(&report);
     Ok(())
 }
@@ -1439,6 +1449,34 @@ pub(crate) fn finish_full_card(
     Ok(())
 }
 
+/// `--label-index` writes no section when no subject of the graphs it reads has
+/// a label. Say so after the build, and name the scope when the file has named
+/// graphs that the index did not read.
+fn warn_if_no_label_index(output: &str, sections: BuildSections, stats: &ingest::BuildStats) {
+    if !sections.label_index {
+        return;
+    }
+    let Ok(rete) = super::range_source::open_local_query(output) else {
+        return;
+    };
+    if rete.has_label_index() {
+        return;
+    }
+    if !sections.label_index_named && stats.named_graphs > 0 {
+        eprintln!(
+            "warning: --label-index wrote no label index: no subject of the default graph has a \
+             label, and the index reads the default graph only. The file has {} named graph(s): \
+             add --label-index-graphs all to index their labels",
+            stats.named_graphs
+        );
+    } else {
+        eprintln!(
+            "warning: --label-index wrote no label index: no subject has a label (rdfs:label, \
+             skos:prefLabel, foaf:name, …)"
+        );
+    }
+}
+
 /// Print the `wrote …` summary for a finished build — quad form when the file has
 /// named graphs, triple form otherwise. Shared by the streaming and in-memory
 /// build paths.
@@ -1499,9 +1537,11 @@ pub(crate) fn repyramid(
         );
     }
     // The same rule for the label index: kept when the input has one, added
-    // with `--label-index`. The SCHEMA section is always written, as by `build`.
+    // with `--label-index`, over the graphs the input's index read. The
+    // SCHEMA section is always written, as by `build`.
     let sections = BuildSections {
         label_index: label_index || rete.has_label_index(),
+        label_index_named: rete.has_label_index() && buildinfo::label_index_covers_named(input),
         schema: true,
         derive_iris: true,
     };

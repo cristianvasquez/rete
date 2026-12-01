@@ -426,6 +426,12 @@ pub(crate) struct BuildParams {
     /// `--label-index`: a LABEL_INDEX section (kind 8) was written.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub label_index: bool,
+    /// `--label-index-graphs`: `all` when the label index read the named
+    /// graphs too; absent for the default graph only. The section does not
+    /// state it, so a rewrite (`repyramid`, `merge`, a conversion) reads it
+    /// here to keep the scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_index_graphs: Option<String>,
     /// `--no-schema`: the SCHEMA section (kind 9) was left out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_schema: bool,
@@ -646,6 +652,20 @@ impl BuildInfo {
 }
 
 /// `rete-cli <version>` — the builder identity stamped into every build info.
+/// Does the label index of the `.rete` at `source` read the named graphs
+/// (`--label-index-graphs all`), as its build record states? `false` when
+/// the file has no record or the record does not say so.
+pub(crate) fn label_index_covers_named(source: &str) -> bool {
+    let Ok(reader) = super::range_source::RangedSourceReader::open(source) else {
+        return false;
+    };
+    let Ok((_, Some(record))) = rete_core::file::read_card_and_build_info_ranged(&reader) else {
+        return false;
+    };
+    BuildInfo::from_json_bytes(&record)
+        .is_ok_and(|info| info.params.label_index_graphs.as_deref() == Some("all"))
+}
+
 pub(crate) fn builder_version() -> String {
     format!("rete-cli {}", env!("CARGO_PKG_VERSION"))
 }
@@ -2232,6 +2252,9 @@ fn command_line(p: &BuildParams) -> String {
     }
     if p.label_index {
         f.push("--label-index".into());
+    }
+    if let Some(g) = &p.label_index_graphs {
+        f.push(format!("--label-index-graphs {g}"));
     }
     if p.no_schema {
         f.push("--no-schema".into());

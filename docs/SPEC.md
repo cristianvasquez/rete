@@ -1267,7 +1267,12 @@ kind-`11` index is invisible to them — outside the content hash, so their
 
 An **opt-in** section (kind `8`, `rete build --label-index`) holding the display
 label of **every** labelled subject of the default graph, sorted for prefix search
-(`rete search <prefix>`, the browser's entity search). It replaces the label block
+(`rete search <prefix>`, the browser's entity search). With
+`rete build --label-index-graphs all` it holds the labels of the named graphs too:
+the candidates of a subject are pooled over every graph before the rules run, so
+the entries are the same set as for one graph that holds all those statements.
+The section does not record the graphs it read; the build record does
+(`label_index_graphs`). It replaces the label block
 the pyramid-meta used to carry (§7.3), which was fetched whole and so capped at
 8,192 entries ranked by out-degree, and which a file without a pyramid lacked
 entirely. The section has no cap and no ranking, does not depend on the pyramid, and

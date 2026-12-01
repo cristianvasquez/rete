@@ -236,6 +236,20 @@ impl SubjectCandidates {
     }
 }
 
+/// The ids of the label and name predicates that occur in `dict`: the
+/// predicates whose triples [`entries_from_sorted_triples`] reads.
+pub(crate) fn label_predicate_ids(dict: &crate::Dictionary) -> std::collections::HashSet<u32> {
+    [
+        DIRECT_LABEL_PREDICATES,
+        FAMILY_NAME_PREDICATES,
+        GIVEN_NAME_PREDICATES,
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|p| dict.predicate_id(p))
+    .collect()
+}
+
 /// The label entries of an in-memory graph: `(key, subject term, label)`,
 /// sorted by `(key, subject)`. `triples` must be the **deduplicated**
 /// default-graph id-triples **sorted by subject** (SPO order), which is what

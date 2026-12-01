@@ -293,6 +293,8 @@ fn convert_bounded(
             build_info: record.to_vec(),
             perms: header.perms,
             label_index,
+            // A conversion keeps the graphs the input's label index read.
+            label_index_named: label_index && super::buildinfo::label_index_covers_named(input),
             schema: true,
             type_override,
             text_index,

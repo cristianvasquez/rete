@@ -225,6 +225,9 @@ pub struct ExternalBuildOptions {
     pub perms: crate::index::PermSet,
     /// Write the LABEL_INDEX section (kind 8). See `extbuild_sections.rs`.
     pub label_index: bool,
+    /// The label index also holds the labels of the named graphs
+    /// (`--label-index-graphs all`).
+    pub label_index_named: bool,
     /// Write the SCHEMA section (kind 9). See `extbuild_sections.rs`.
     pub schema: bool,
     /// The schema's type predicate; `rdf:type` when `None`.
@@ -334,6 +337,7 @@ impl Default for ExternalBuildOptions {
             build_info: Vec::new(),
             perms: crate::index::PermSet::ALL,
             label_index: false,
+            label_index_named: false,
             schema: false,
             type_override: None,
             text_index: None,
@@ -510,9 +514,9 @@ where
     // on, so nothing of them is spilled beside the chunk files. A sort run
     // gets an eighth of the budget while the remap runs, a quarter once the
     // file is written.
-    let mut ext_labels = opts
-        .label_index
-        .then(|| ExtLabels::new(&tmp.dir, (budget / 8) as usize));
+    let mut ext_labels = opts.label_index.then(|| {
+        ExtLabels::new(&tmp.dir, (budget / 8) as usize).with_named(opts.label_index_named)
+    });
     let mut ext_schema = opts.schema.then(|| {
         ExtSchema::new(
             &tmp.dir,
@@ -2276,13 +2280,16 @@ fn remap_chunks(
             let gmap = if quad_layout { &maps.subj } else { &maps.graph };
             let mut rd = RunReader::<IdQuad>::open(chunk.qtri.clone());
             while let Some((g, s, p, o)) = rd.next()? {
-                q.push((
-                    gmap[(g - 1) as usize],
+                let (gs, gp, go) = (
                     maps.subj[(s - 1) as usize],
                     maps.pred[(p - 1) as usize],
                     maps.obj[(o - 1) as usize],
-                ))?;
+                );
+                q.push((gmap[(g - 1) as usize], gs, gp, go))?;
                 ticker.tick(1);
+                if let Some(x) = labels.as_deref_mut() {
+                    x.tee_named(gs, gp, go)?;
+                }
             }
         } else {
             chunk.qtri.remove();

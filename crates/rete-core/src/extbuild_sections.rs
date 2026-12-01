@@ -62,6 +62,8 @@ pub(crate) struct ExtLabels {
     /// global predicate id → slot, sorted by id; set after the merge
     slots: Vec<(u32, Slot)>,
     ids: ExtSorter<(u32, u32, u32)>,
+    /// Also the named graphs' statements (`--label-index-graphs all`).
+    named: bool,
 }
 
 /// A finished LABEL_INDEX, ready to append: `digest ++ head ++ body file`.
@@ -78,7 +80,14 @@ impl ExtLabels {
             dir: dir.to_path_buf(),
             slots: Vec::new(),
             ids: ExtSorter::new(dir, "lab-ids", run_bytes),
+            named: false,
         }
+    }
+
+    /// Also index the labels of the named graphs ([`tee_named`](Self::tee_named)).
+    pub(crate) fn with_named(mut self, named: bool) -> Self {
+        self.named = named;
+        self
     }
 
     /// The label predicates' global ids, from the dictionary merge.
@@ -91,6 +100,17 @@ impl ExtLabels {
     pub(crate) fn tee(&mut self, s: u32, p: u32, o: u32) -> std::io::Result<()> {
         if let Ok(i) = self.slots.binary_search_by_key(&p, |&(id, _)| id) {
             self.ids.push((o, self.slots[i].1 as u32, s))?;
+        }
+        Ok(())
+    }
+
+    /// The remap pass: one named-graph statement in global ids, kept only when
+    /// the index covers the named graphs. A statement in several graphs is
+    /// teed once for each: the rules pool a subject's candidates, so a repeat
+    /// changes nothing.
+    pub(crate) fn tee_named(&mut self, s: u32, p: u32, o: u32) -> std::io::Result<()> {
+        if self.named {
+            self.tee(s, p, o)?;
         }
         Ok(())
     }
@@ -477,9 +497,19 @@ mod tests {
     }
 
     fn reference(quads: &[RawQuad], label_index: bool, schema: bool) -> Vec<u8> {
+        reference_scoped(quads, label_index, false, schema)
+    }
+
+    fn reference_scoped(
+        quads: &[RawQuad],
+        label_index: bool,
+        label_index_named: bool,
+        schema: bool,
+    ) -> Vec<u8> {
         let opts = AssembleOptions {
             with_pyramid: false,
             label_index,
+            label_index_named,
             schema,
             graph_layout: crate::GraphLayout::Quad,
             ..AssembleOptions::sectioned()
@@ -500,6 +530,16 @@ mod tests {
     }
 
     fn external(quads: &[RawQuad], label_index: bool, schema: bool, tag: &str) -> Vec<u8> {
+        external_scoped(quads, label_index, false, schema, tag)
+    }
+
+    fn external_scoped(
+        quads: &[RawQuad],
+        label_index: bool,
+        label_index_named: bool,
+        schema: bool,
+        tag: &str,
+    ) -> Vec<u8> {
         let dir = std::env::temp_dir().join(format!(
             "rete-extsec-{tag}-{}-{:?}",
             std::process::id(),
@@ -519,6 +559,7 @@ mod tests {
                 memory_budget: 0,
                 tmp_dir: Some(dir.clone()),
                 label_index,
+                label_index_named,
                 schema,
                 ..Default::default()
             },
@@ -563,6 +604,44 @@ mod tests {
         assert_ne!(front(&plain).0.content_hash, h.content_hash);
         assert!(crate::verify(&plain).unwrap());
         assert!(crate::verify(&ext).unwrap());
+    }
+
+    /// `--label-index-graphs all`: both builds index the named graphs' labels,
+    /// to the same bytes, and a subject labelled in several graphs is one
+    /// entry per key.
+    #[test]
+    fn named_graph_labels_are_indexed_alike_by_both_builds() {
+        let mut quads = section_quads(600);
+        let g = |n: &str| Some(format!("<http://ex/{n}>"));
+        for (s, label, graph) in [
+            ("<http://ex/g-only>", "\"In a named graph\"", g("graph2")),
+            ("<http://ex/two>", "\"Twice labelled\"", g("graph")),
+            ("<http://ex/two>", "\"Twice labelled\"", g("graph2")),
+            ("<http://ex/two>", "\"twice LABELLED\"@en", g("graph2")),
+        ] {
+            quads.push((s.into(), TITLE.into(), label.into(), graph));
+        }
+        let mem = reference_scoped(&quads, true, true, true);
+        for split in [None, Some((4 * 1024, 1 << 10))] {
+            crate::extsort::TEST_RUN_BYTES.with(|c| c.set(Some(4 * 1024)));
+            crate::extbuild::TEST_SPLIT.with(|c| c.set(split));
+            let ext = external_scoped(&quads, true, true, true, "named");
+            crate::extbuild::TEST_SPLIT.with(|c| c.set(None));
+            crate::extsort::TEST_RUN_BYTES.with(|c| c.set(None));
+            assert!(
+                ext == mem,
+                "the external build writes the in-memory bytes, split {split:?}"
+            );
+        }
+        let rete = crate::Rete::open(&mem).unwrap();
+        assert_eq!(rete.prefix_search("in a named graph", 3).len(), 1);
+        let two = rete.prefix_search("twice", 5);
+        assert_eq!(two.len(), 1, "one entry per (subject, key): {two:?}");
+        // The default graph's labels are still there.
+        assert!(!rete.prefix_search("title 11 of a work", 3).is_empty());
+        // The default scope leaves the named graphs out, as before.
+        let default = crate::Rete::open(&reference(&quads, true, true)).unwrap();
+        assert!(default.prefix_search("twice", 3).is_empty());
     }
 
     #[test]

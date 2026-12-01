@@ -45,6 +45,14 @@ versioning for its Rust, CLI, and WASM APIs from 1.0.0 onward.
   Data: services 2026-12-03, weather 2026-11-29, land 2026-11-30.
   See [its guide](docs/building-guide.md).
 
+- **`rete build --label-index-graphs all`: a label index for data in named
+  graphs.** `--label-index` reads the default graph only (SPEC §6.4), so a
+  TriG dump with all its data in named graphs got no label index. With
+  `all` the index also reads every named graph; a subject labelled in
+  several graphs is one entry per label. The in-memory and the
+  memory-bounded build write the same bytes. `repyramid`, `merge` and
+  `convert` keep the scope of the input's index, from its build record.
+
 ### Changed
 
 - **A query of two parts, each starting at its own constant, joins them as
@@ -68,6 +76,27 @@ versioning for its Rust, CLI, and WASM APIs from 1.0.0 onward.
   check of the page (modules, imports, translations, files, data versions);
   the browser checks, 38 with the dashboard, run on a GPU with
   `bash tests/gate/run-building.sh` before a PR (see `tests/gate/README.md`).
+
+### Fixed
+
+- **A string computed for each row no longer costs time in proportion to the
+  long literals of the file.** `BIND(CONCAT("2", STR(?s)) AS ?k)` looks the
+  new string up in the dictionary, and each comparison read a stored literal
+  whole: on a file with 20,876 literals of up to 359 KB, 55,692 rows took
+  14.8 s. The closing quote is now found from the end of the token, and the
+  body is decoded only up to the first char that differs: 0.66 s. The same
+  results.
+- **`?a <p>+ ?b` with both ends unbound follows the triples of `<p>`, not
+  the size of the file.** It searched from every node of the dictionary: 2
+  `<p>` triples in a file of 10^6 took 1.1 s. A path with no zero-length
+  match now starts from the nodes of its first step: 2 ms. A SKOS
+  `?c skos:broader+ ?a` on 647,389 triples: 73 ms to 4 ms. The same rows.
+- **`--label-index` that writes nothing says so.** When the graphs the index
+  reads have no label, the build writes no section; it now prints a warning,
+  which names `--label-index-graphs all` when the file has named graphs.
+  `rete search` on such a file told the user to rebuild with
+  `--label-index`, the flag that was given; it now names the cause.
+  `rete build --help` says the index reads the default graph.
 
 ## [0.7.10] - 2026-11-28
 

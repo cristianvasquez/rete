@@ -224,6 +224,8 @@ pub(crate) fn merge_cmd(
     // file always carries a SCHEMA section, as `rete build` writes. And the
     // named-graph layout: a quad-index input makes a quad-index merge.
     let mut label_index = false;
+    // An input whose label index read the named graphs: the merge's does too.
+    let mut label_index_named = false;
     // Format 0x06 stores named graphs in the quad index only.
     let graphs = rete_core::GraphLayout::Quad;
     let budget = memory_budget_mb.saturating_mul(1 << 20);
@@ -237,6 +239,8 @@ pub(crate) fn merge_cmd(
         named |= rete.header().has_quads();
         perms_bits |= rete.header().perms.bits();
         label_index |= rete.has_label_index();
+        label_index_named |=
+            rete.has_label_index() && crate::commands::buildinfo::label_index_covers_named(path);
     }
 
     // The inputs' own cards are not carried (see the module docs): say so when
@@ -271,6 +275,7 @@ pub(crate) fn merge_cmd(
         reason: false,
         sections: crate::commands::build::BuildSections {
             label_index,
+            label_index_named,
             schema: true,
             derive_iris: true,
         },
@@ -386,6 +391,7 @@ pub(crate) fn merge_cmd(
             build_info: Vec::new(),
             perms,
             label_index,
+            label_index_named,
             schema: true,
             type_override: None,
             text_index: None,

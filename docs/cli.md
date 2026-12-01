@@ -142,13 +142,19 @@ a plain build.
 
 **Labels and schema have sections of their own, outside the pyramid.**
 `--label-index` writes a LABEL_INDEX section (kind 8): the display label of
-**every** labelled subject — `rdfs:label`, `skos:prefLabel`/`altLabel`,
+**every** labelled subject of the default graph — `rdfs:label`, `skos:prefLabel`/`altLabel`,
 `foaf:name`, `dc`/`dcterms:title`, `schema:name`, and for people who carry only
 given and family names, `"family, given"` — sorted for
 [`rete search <prefix>`](#rete-search-file-prefix---contains-word---contains-prefix-p---limit-n---json).
 It has no cap, and a remote prefix search reads a few small ranges of it and no
 dictionary. Without the flag the file has **no label index at all**: the
-pyramid-meta no longer carries the 8,192-entry block it used to. Every build also
+pyramid-meta no longer carries the 8,192-entry block it used to. A file whose
+data is in named graphs (most TriG dumps) needs `--label-index-graphs all`:
+the index then reads the default graph and every named graph, and a subject
+labelled in several graphs is one entry per label (the index does not record
+the graph). When the graphs it reads have no label, the build writes no
+section and prints a warning; `repyramid`, `merge` and `convert` keep the
+scope of the input's index (from its build record). Every build also
 writes a SCHEMA section (kind 9) — the class hierarchy and level rollups, the
 coherence axioms, the planner's per-predicate `query_stats` and the
 characteristic sets — computed without the pyramid, so `--no-pyramid` and
@@ -438,6 +444,7 @@ before re-checking every row. Three flags set the scope; each needs
 
 | flag | default | what it covers |
 | --- | --- | --- |
+| `--label-index-graphs default\|all` | `default` | Which graphs the label index (`--label-index`) reads. `default`: the default graph (SPEC §6.4). `all`: the default graph and every named graph. |
 | `--text-index-graphs default\|all` | `default` | `default`: the default graph's literals — the scope of every index built before 0.4.0. `all`: those and every named graph's. |
 | `--text-index-include <IRI>` | every predicate | only the literals of this predicate; repeat the flag for several |
 | `--text-index-exclude <IRI>` | none left out | every predicate's literals but this one's; repeat for several |
@@ -1171,7 +1178,8 @@ fast path for autocomplete. Labels come from `rdfs:label`, `skos:prefLabel`/`alt
 given/family names `"family, given"` (so `svobodová, j` finds the author). A file
 built before the section existed answers from the bounded block its pyramid-meta
 carried instead (the 8,192 most-connected labelled subjects, direct labels only).
-A file with neither says so; rebuild with `--label-index`.
+A file with neither says so, and names `--label-index-graphs all` when the
+file has named graphs.
 
 **Full-text** (`--contains <word>…`) — the subjects whose literals contain
 **every** given word (whole-word, case-insensitive — AND), printed one IRI per

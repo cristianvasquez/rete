@@ -279,6 +279,23 @@ pub(crate) fn stats(file: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What `rete search` says on a file with no label index. A build with
+/// `--label-index` writes none when the graphs it reads have no label, so the
+/// hint names that cause too, not only the flag.
+pub(crate) fn no_label_index_hint(has_named_graphs: bool) -> String {
+    let mut hint = String::from(
+        "(this file has no label index: `rete build --label-index` writes one when a subject \
+         of the default graph has a label",
+    );
+    if has_named_graphs {
+        hint.push_str(
+            "; this file has named graphs, add `--label-index-graphs all` to index their labels",
+        );
+    }
+    hint.push(')');
+    hint
+}
+
 /// Prefix-search the label index: print the subjects whose label starts with
 /// `prefix` (case-insensitive), as `label  <iri>`. Reads the LABEL_INDEX section
 /// (or, on an older file, the bounded label block of the pyramid-meta) — no
@@ -307,7 +324,7 @@ pub(crate) fn search(file: &str, prefix: &str, limit: usize, json: bool) -> anyh
     }
     if hits.is_empty() {
         if !rete.has_label_index() && rete.label_index().is_empty() {
-            eprintln!("(this file has no label index — rebuild with `rete build --label-index`)");
+            eprintln!("{}", no_label_index_hint(rete.header().has_quads()));
         } else {
             println!("(no labels match \"{prefix}\")");
         }

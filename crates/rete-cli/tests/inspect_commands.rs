@@ -440,3 +440,56 @@ fn verify_streams_and_rejects_tampering_and_truncation() {
     std::fs::write(&short, &bytes[..bytes.len() / 2]).unwrap();
     common::rete().arg("verify").arg(&short).assert().failure();
 }
+
+/// `--label-index` reads the default graph; on data in named graphs it writes
+/// no section, and the build and `rete search` name the cause and the flag.
+/// `--label-index-graphs all` indexes the named graphs' labels.
+#[test]
+fn label_index_on_named_graphs_warns_and_label_index_graphs_all_indexes_them() {
+    let fixture = common::fixture();
+    let source = fixture.write(
+        "named.trig",
+        "<urn:g> { <urn:a> <http://www.w3.org/2000/01/rdf-schema#label> \"Alpha\" . }\n",
+    );
+    let default = fixture.path("default.rete");
+    common::rete()
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(&default)
+        .arg("--label-index")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("wrote no label index"))
+        .stderr(predicate::str::contains("--label-index-graphs all"));
+    common::rete()
+        .arg("search")
+        .arg(&default)
+        .arg("Al")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("this file has named graphs"));
+
+    let all = fixture.path("all.rete");
+    common::build(
+        &source,
+        &all,
+        &["--label-index", "--label-index-graphs", "all"],
+    );
+    common::rete()
+        .arg("search")
+        .arg(&all)
+        .arg("Al")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Alpha"));
+
+    common::rete()
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(fixture.path("no-flag.rete"))
+        .args(["--label-index-graphs", "all"])
+        .assert()
+        .failure();
+}

@@ -240,7 +240,10 @@ pub(crate) fn search_url(
                 crate::JSON_SCHEMA_VERSION
             );
         } else {
-            eprintln!("(this file has no label index — rebuild with `rete build --label-index`)");
+            eprintln!(
+                "{}",
+                super::inspect::no_label_index_hint(view.header().has_quads())
+            );
         }
         return Ok(());
     }

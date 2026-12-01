@@ -1361,6 +1361,10 @@ pub struct AssembleOptions<'a> {
     pub pyramid_layout: crate::file::PyramidLayout,
     /// Write the LABEL_INDEX section (kind 8, `rete build --label-index`).
     pub label_index: bool,
+    /// The label index also holds the labels of the named graphs
+    /// (`rete build --label-index-graphs all`). Without it, only the default
+    /// graph's (SPEC §6.4).
+    pub label_index_named: bool,
     /// Write the SCHEMA section (kind 9; `rete build` writes it unless
     /// `--no-schema`).
     pub schema: bool,
@@ -1382,6 +1386,7 @@ impl AssembleOptions<'_> {
             graph_layout: GraphLayout::PerGraph,
             pyramid_layout: crate::file::PyramidLayout::Combined,
             label_index: false,
+            label_index_named: false,
             schema: false,
         }
     }
@@ -1752,7 +1757,30 @@ fn finish_assembly<M: IntoMetadata>(
     if opts.label_index || opts.schema {
         progress::begin(Phase::LabelsSchema, None, Unit::None);
         crate::schema_section::sort_dedup_spo(&mut default_triples);
-        if opts.label_index {
+        if opts.label_index && opts.label_index_named && has_named {
+            // The label triples of every graph, in SPO order. A subject with
+            // labels in several graphs is one subject: its candidates are
+            // pooled, and the rules give one entry per key.
+            let pids = crate::label_index::label_predicate_ids(&dict);
+            let is_label = |t: &(u32, u32, u32)| pids.contains(&t.1);
+            let mut triples: Vec<(u32, u32, u32)> =
+                default_triples.iter().copied().filter(is_label).collect();
+            match &named {
+                NamedQuads::PerGraph(m) => {
+                    for g in m.values() {
+                        triples.extend(g.iter().copied().filter(is_label));
+                    }
+                }
+                NamedQuads::Quad { quads, .. } => {
+                    triples.extend(quads.iter().map(|q| (q[1], q[2], q[3])).filter(is_label));
+                }
+            }
+            triples.sort_unstable();
+            triples.dedup();
+            let entries = crate::label_index::entries_from_sorted_triples(&dict, &triples);
+            label_section =
+                crate::label_index::encode_section(&entries, crate::file::writer_codec());
+        } else if opts.label_index {
             let entries = crate::label_index::entries_from_sorted_triples(&dict, &default_triples);
             label_section =
                 crate::label_index::encode_section(&entries, crate::file::writer_codec());
