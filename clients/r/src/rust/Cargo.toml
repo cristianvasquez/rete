@@ -39,3 +39,7 @@ rete-core = { path = '../../../../crates/rete-core', features = ['http', 'parall
 [profile.release]
 lto = true
 codegen-units = 1
+
+# The fix of chained arithmetic (`a - b + c`); see the root Cargo.toml.
+[patch.crates-io]
+spargebra = { path = "../../../../vendor/spargebra" }

@@ -48,3 +48,7 @@ rete-core = { path = "../../crates/rete-core", features = ["compression", "paral
 # SERVICE federation's HTTP client, mirroring rete-cli (rustls via the `tls`
 # feature — no system OpenSSL anywhere wheels land).
 ureq = { version = "2", default-features = false, features = ["tls"] }
+
+# The fix of chained arithmetic (`a - b + c`); see the root Cargo.toml.
+[patch.crates-io]
+spargebra = { path = "../../vendor/spargebra" }

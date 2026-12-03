@@ -49,6 +49,11 @@ ships = "the Rete File Explorer installers (macOS and Windows only, desktop-rele
 path = "fuzz"
 ships = "nothing (the cargo-fuzz harness), audited so its lockfile stays honest"
 
+[[cargo]]
+path = "vendor/spargebra"
+lockfile = "generated"
+skip = "patched copy of spargebra 0.3.5 (see its PATCH.md), built only through [patch.crates-io]; its dependencies are locked and audited in each project that uses it"
+
 # ---------------------------------------------------------------------------
 # npm packages, audited with `npm audit --omit=dev`: only what ships. Build and
 # test tooling (devDependencies) is out of scope here.

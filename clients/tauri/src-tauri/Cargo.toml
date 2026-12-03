@@ -40,3 +40,7 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
+
+# The fix of chained arithmetic (`a - b + c`); see the root Cargo.toml.
+[patch.crates-io]
+spargebra = { path = "../../../vendor/spargebra" }
