@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Retelens",
-  "version": "0.0.0",
+  "version": "0.7.11",
   "description": "View .rete graph files and PMTiles maps where they are hosted, and read a page's schema.org data as a graph, on demand.",
   "icons": {
     "16": "icons/icon16.png",
@@ -76,6 +76,7 @@
         "lib/cells.js",
         "lib/stats.js",
         "lib/hints.js",
+        "lib/costs.js",
         "lib/views.js",
         "lib/maps.js",
         "lib/graph-view.js",
@@ -108,6 +109,7 @@
         "lib/cells.js",
         "lib/stats.js",
         "lib/hints.js",
+        "lib/costs.js",
         "lib/views.js",
         "lib/maps.js",
         "lib/graph-view.js",
@@ -139,6 +141,7 @@
         "lib/cells.js",
         "lib/stats.js",
         "lib/hints.js",
+        "lib/costs.js",
         "lib/views.js",
         "lib/maps.js",
         "lib/graph-view.js",
