@@ -43,6 +43,11 @@ getrandom = { version = "0.2", features = ["custom"] }
 # `--cfg getrandom_backend="custom"`, which build.rs requires for the wasm
 # target, and src/lib.rs defines `__getrandom_v03_custom`.
 getrandom03 = { package = "getrandom", version = "0.3" }
+# oxrdf 0.3.6 (2026-12-09) accepts rand 0.10, which uses getrandom 0.4. This
+# crate has no committed lockfile, so a new build would take it, and getrandom
+# 0.4 has no backend here (scripts/check_getrandom03.sh ffi fails). Hold oxrdf
+# 0.3 below 0.3.6 until the custom backend covers getrandom 0.4.
+oxrdf03 = { package = "oxrdf", version = ">=0.3.0, <0.3.6" }
 
 [profile.release]
 # panic=abort so a Rust panic traps as a clean wasm `unreachable` (Chicory
