@@ -45,7 +45,8 @@ are the full references.
   domain/range type inference by query rewriting — `reason=true`
   (clients/Space), `--entail` (CLI), 🧠 toggle (playground).
 
-**Rejected loudly, never mis-evaluated**: `SERVICE ?var`, and ORDER BY
+**Rejected loudly, never mis-evaluated**: `SERVICE ?var` with no pattern
+before it that binds `?var`, and ORDER BY
 key *expressions* (bare variables/constants only — compute the key in a
 BIND first).
 

@@ -1060,7 +1060,12 @@ it knows. Put <code>VALUES</code>/constants inside the block, as above.</li>
 <li>The engine performs no I/O itself: the CLI and the browser client attach the
 HTTP transport (<code>ServiceClient</code>); in the browser the endpoint must allow
 CORS (the big public ones do).</li>
-<li><code>SERVICE ?endpoint { … }</code> (a variable endpoint) is not supported.</li>
+<li><code>SERVICE ?endpoint { … }</code> (a variable endpoint) is supported when the pattern
+<strong>before</strong> the block binds the variable: <code>{ ?c void:sparqlEndpoint ?endpoint } SERVICE ?endpoint { … }</code>. The block is sent once to each distinct IRI, one
+call after the other, and each row joins the solutions of its own endpoint.
+A variable that is unbound or not an IRI is an error; under <code>SILENT</code> that
+row, like the rows of an endpoint whose call failed, is kept with the
+block's variables unbound.</li>
 </ul>
 <h2 id="rdf-star">RDF-star</h2>
 <p>rete supports <strong>RDF-star</strong>: a <em>quoted triple</em> <code>&lt;&lt; s p o &gt;&gt;</code> may stand in the
@@ -1437,7 +1442,8 @@ doesn't implement (e.g. <code>&lt;http://ex.org/fn#match&gt;(?o)</code>) fails w
 <h2 id="not-supported">Not supported</h2>
 <p>These are <strong>rejected with a clear error</strong> — never silently mis-evaluated:</p>
 <ul>
-<li><strong><code>SERVICE ?var</code></strong> — federation to a variable-bound endpoint.</li>
+<li><strong><code>SERVICE ?var</code> with nothing before it that binds <code>?var</code></strong> — the pattern
+that binds the endpoint must come first (see Federation).</li>
 <li><strong>Extension functions</strong> other than the XSD casts, GeoSPARQL <code>geof:</code> and
 <code>geo3:</code> ones — the error names the function IRI.</li>
 <li>Complex <code>ORDER BY</code> <strong>key expressions</strong> beyond a bare variable/constant are not

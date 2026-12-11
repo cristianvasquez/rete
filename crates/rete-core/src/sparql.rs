@@ -225,14 +225,26 @@ pub enum Plan {
     /// solution (per the spec); otherwise it fails the whole query.
     Service {
         silent: bool,
-        /// The endpoint IRI (no angle brackets) — where the sub-query is sent.
-        endpoint: String,
-        /// Variables the inner pattern can bind (an over-approximation is fine:
-        /// unreturned variables just stay unbound).
+        /// Where the sub-query is sent: a fixed IRI, or a variable that the
+        /// left side of the enclosing join binds (one call per distinct value).
+        endpoint: ServiceEndpoint,
+        /// Variables the block can bind (an over-approximation is fine:
+        /// unreturned variables just stay unbound). With a variable endpoint
+        /// the endpoint variable is one of them, so it has a slot.
         vars: Vec<String>,
         /// The inner pattern as a standalone `SELECT`, exactly what is sent.
         query: String,
     },
+}
+
+/// The endpoint of a `SERVICE` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceEndpoint {
+    /// `SERVICE <iri> { … }` — the IRI, no angle brackets.
+    Iri(String),
+    /// `SERVICE ?var { … }` — the variable name. The pattern before the block
+    /// must bind it; each distinct IRI it takes gets one call.
+    Var(String),
 }
 
 /// The target of a `GRAPH` block.

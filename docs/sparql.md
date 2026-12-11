@@ -490,7 +490,13 @@ Notes:
 - The engine performs no I/O itself: the CLI and the browser client attach the
   HTTP transport (`ServiceClient`); in the browser the endpoint must allow
   CORS (the big public ones do).
-- `SERVICE ?endpoint { … }` (a variable endpoint) is not supported.
+- `SERVICE ?endpoint { … }` (a variable endpoint) is supported when the pattern
+  **before** the block binds the variable: `{ ?c void:sparqlEndpoint ?endpoint }
+  SERVICE ?endpoint { … }`. The block is sent once to each distinct IRI, one
+  call after the other, and each row joins the solutions of its own endpoint.
+  A variable that is unbound or not an IRI is an error; under `SILENT` that
+  row, like the rows of an endpoint whose call failed, is kept with the
+  block's variables unbound.
 
 ## RDF-star
 
@@ -930,7 +936,8 @@ implemented`.
 
 These are **rejected with a clear error** — never silently mis-evaluated:
 
-- **`SERVICE ?var`** — federation to a variable-bound endpoint.
+- **`SERVICE ?var` with nothing before it that binds `?var`** — the pattern
+  that binds the endpoint must come first (see Federation).
 - **Extension functions** other than the XSD casts, GeoSPARQL `geof:` and
   `geo3:` ones — the error names the function IRI.
 - Complex `ORDER BY` **key expressions** beyond a bare variable/constant are not

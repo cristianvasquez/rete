@@ -152,13 +152,117 @@ fn no_attached_client_is_a_clear_error() {
     assert!(matches!(&err, SparqlError::Service(m) if m.contains("no SERVICE client")));
 }
 
+/// Answers by endpoint: `http://ep/fail` fails, any other endpoint returns one
+/// solution whose `?x` names the endpoint. Records every call.
+#[derive(Default)]
+struct ByEndpoint(Arc<Mutex<Vec<String>>>);
+
+impl ServiceClient for ByEndpoint {
+    fn query(&self, endpoint: &str, _query: &str) -> Result<Vec<Binding>, String> {
+        self.0.lock().unwrap().push(endpoint.to_string());
+        if endpoint == "http://ep/fail" {
+            return Err(format!("{endpoint}: unreachable"));
+        }
+        Ok(vec![binding(&[("x", &format!("\"from {endpoint}\""))])])
+    }
+}
+
+/// A local list of endpoints: `nt` holds `<s> <http://ex/endpoint> <o>` lines.
+fn open_endpoints(nt: &str) -> (Rete, Arc<Mutex<Vec<String>>>) {
+    let quads = parse_statements(nt, "nt").unwrap();
+    let bytes = assemble_dataset(quads, &[]).0;
+    let mut rete = Rete::open(&bytes).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    rete.set_service_client(Box::new(ByEndpoint(calls.clone())));
+    (rete, calls)
+}
+
+const TWO_ENDPOINTS: &str = "<http://ex/a> <http://ex/endpoint> <http://ep/1> .\n\
+                             <http://ex/b> <http://ex/endpoint> <http://ep/2> .\n\
+                             <http://ex/c> <http://ex/endpoint> <http://ep/1> .\n";
+
+const WITH_FAILING: &str = "<http://ex/a> <http://ex/endpoint> <http://ep/1> .\n\
+                            <http://ex/b> <http://ex/endpoint> <http://ep/fail> .\n";
+
+fn sorted(rows: &[Binding], var: &str) -> Vec<String> {
+    let mut v: Vec<String> = rows
+        .iter()
+        .map(|b| b.get(var).cloned().unwrap_or_else(|| "-".to_string()))
+        .collect();
+    v.sort();
+    v
+}
+
 #[test]
-fn variable_endpoint_is_unsupported() {
-    let bytes = local_file();
-    let rete = Rete::open(&bytes).unwrap();
-    let q = "SELECT ?x WHERE { SERVICE ?ep { ?x ?p ?o } }";
-    assert!(matches!(
-        eval_sparql(&rete, q),
-        Err(SparqlError::Unsupported(_))
-    ));
+fn variable_endpoint_calls_each_distinct_endpoint_once() {
+    let (rete, calls) = open_endpoints(TWO_ENDPOINTS);
+    let q = "SELECT ?s ?ep ?x WHERE { ?s <http://ex/endpoint> ?ep . SERVICE ?ep { ?x ?p ?o } }";
+    let (_, rows) = eval_sparql(&rete, q).unwrap();
+    // Three local rows, two endpoints: each row gets the answer of its own
+    // endpoint, and no row gets the answer of the other one.
+    assert_eq!(rows.len(), 3);
+    for b in &rows {
+        let ep = b["ep"].trim_matches(|c| c == '<' || c == '>');
+        assert_eq!(b["x"], format!("\"from {ep}\""));
+    }
+    let mut sent = calls.lock().unwrap().clone();
+    sent.sort();
+    assert_eq!(sent, ["http://ep/1", "http://ep/2"]);
+}
+
+#[test]
+fn variable_endpoint_after_a_subquery_and_in_optional() {
+    let (rete, _) = open_endpoints(TWO_ENDPOINTS);
+    let q = "SELECT ?ep ?x WHERE { \
+                { SELECT DISTINCT ?ep WHERE { ?s <http://ex/endpoint> ?ep } } \
+                SERVICE ?ep { SELECT ?x WHERE { ?x ?p ?o } LIMIT 1 } } ORDER BY ?ep";
+    let (_, rows) = eval_sparql(&rete, q).unwrap();
+    assert_eq!(
+        sorted(&rows, "x"),
+        ["\"from http://ep/1\"", "\"from http://ep/2\""]
+    );
+
+    let (rete, _) = open_endpoints(WITH_FAILING);
+    let q = "SELECT ?ep ?x WHERE { ?s <http://ex/endpoint> ?ep . \
+                OPTIONAL { SERVICE SILENT ?ep { ?x ?p ?o } } }";
+    let (_, rows) = eval_sparql(&rete, q).unwrap();
+    assert_eq!(sorted(&rows, "x"), ["\"from http://ep/1\"", "-"]);
+}
+
+#[test]
+fn variable_endpoint_failure_errors_or_degrades_under_silent() {
+    // Without SILENT one failed endpoint fails the query.
+    let (rete, _) = open_endpoints(WITH_FAILING);
+    let q = "SELECT ?ep ?x WHERE { ?s <http://ex/endpoint> ?ep . SERVICE ?ep { ?x ?p ?o } }";
+    let err = eval_sparql(&rete, q).unwrap_err();
+    assert!(matches!(&err, SparqlError::Service(m) if m.contains("http://ep/fail")));
+    // The error does not leak into the next query on the same handle.
+    assert!(eval_sparql(&rete, "SELECT ?s WHERE { ?s ?p ?o }").is_ok());
+
+    // Under SILENT the row of the failed endpoint is kept, `?x` unbound, and
+    // it does not join the rows of the other endpoint.
+    let q = "SELECT ?ep ?x WHERE { ?s <http://ex/endpoint> ?ep . SERVICE SILENT ?ep { ?x ?p ?o } }";
+    let (_, rows) = eval_sparql(&rete, q).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(sorted(&rows, "x"), ["\"from http://ep/1\"", "-"]);
+}
+
+#[test]
+fn variable_endpoint_not_bound_or_not_an_iri_is_an_error() {
+    // Nothing binds the variable.
+    let (rete, calls) = open_endpoints(TWO_ENDPOINTS);
+    let err = eval_sparql(&rete, "SELECT ?x WHERE { SERVICE ?ep { ?x ?p ?o } }").unwrap_err();
+    assert!(matches!(&err, SparqlError::Service(m) if m.contains("not bound")));
+    // SILENT: one empty solution.
+    let (_, rows) =
+        eval_sparql(&rete, "SELECT ?x WHERE { SERVICE SILENT ?ep { ?x ?p ?o } }").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(calls.lock().unwrap().is_empty());
+
+    // A literal is not an endpoint.
+    let (rete, calls) = open_endpoints("<http://ex/a> <http://ex/endpoint> \"text\" .\n");
+    let q = "SELECT ?x WHERE { ?s <http://ex/endpoint> ?ep . SERVICE ?ep { ?x ?p ?o } }";
+    let err = eval_sparql(&rete, q).unwrap_err();
+    assert!(matches!(&err, SparqlError::Service(m) if m.contains("not an IRI")));
+    assert!(calls.lock().unwrap().is_empty());
 }

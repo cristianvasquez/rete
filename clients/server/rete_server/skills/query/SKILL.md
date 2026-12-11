@@ -141,7 +141,8 @@ any other SPARQL endpoint works too, so one query can join a graph with
 another graph or a live endpoint such as Wikidata or DBpedia with `SERVICE`.
 The block is sent to the remote side as written, with no bound join, so an
 open pattern asks it for everything it knows. Put `VALUES` or constants inside
-the block and keep it selective. `SERVICE ?var` is rejected.
+the block and keep it selective. `SERVICE ?var` works when the pattern
+before the block binds `?var`: one call per distinct endpoint.
 
 ```sparql
 SELECT ?paper ?name WHERE {

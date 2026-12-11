@@ -619,14 +619,18 @@ fn build(mut p: &GraphPattern, sel: &mut Select, mut in_where: bool) -> Result<P
             inner,
             silent,
         } => {
-            let endpoint = match name {
-                NamedNodePattern::NamedNode(n) => n.as_str().to_string(),
-                NamedNodePattern::Variable(_) => {
-                    return Err(SparqlError::Unsupported("SERVICE with a variable endpoint"))
-                }
-            };
             let mut vars = std::collections::BTreeSet::new();
             collect_pattern_variables(inner, &mut vars);
+            let endpoint = match name {
+                NamedNodePattern::NamedNode(n) => ServiceEndpoint::Iri(n.as_str().to_string()),
+                // The endpoint variable is one of the block's variables: it
+                // gets a slot, and the join with the pattern that binds it
+                // (`service_var_join`) calls each endpoint once.
+                NamedNodePattern::Variable(v) => {
+                    vars.insert(v.as_str().to_string());
+                    ServiceEndpoint::Var(v.as_str().to_string())
+                }
+            };
             let query = Query::Select {
                 dataset: None,
                 pattern: (**inner).clone(),
@@ -1262,9 +1266,12 @@ mod tests {
             fixed_service.plan,
             Plan::Service { silent: true, .. }
         ));
+        let var_service =
+            parse_select("SELECT * WHERE { SERVICE ?endpoint { ?s ?p ?o } }").unwrap();
         assert!(matches!(
-            parse_select("SELECT * WHERE { SERVICE ?endpoint { ?s ?p ?o } }"),
-            Err(SparqlError::Unsupported(_))
+            &var_service.plan,
+            Plan::Service { endpoint: ServiceEndpoint::Var(v), vars, .. }
+                if v == "endpoint" && vars.iter().any(|x| x == "endpoint")
         ));
     }
 

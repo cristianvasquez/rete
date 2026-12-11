@@ -1923,7 +1923,8 @@ plan algebra — `Bgp`/`Join`/`Union`/`Minus`/`LeftJoin`/`Filter`/`Path`/`Values
   and its solutions join on shared variables. `SERVICE SILENT` degrades a failed
   call to one empty solution per the spec.
 - **Not supported (rejected with a clear error, never silently mis-evaluated):**
-  `SERVICE ?var` (a variable-bound endpoint). Complex ORDER BY key *expressions*
+  `SERVICE ?var` when no pattern before the block binds `?var` (bound, it is
+  one call per distinct endpoint). Complex ORDER BY key *expressions*
   (beyond a bare variable/constant) are also not yet evaluated for ordering.
 
 The planner's job is to minimize **bytes fetched**, not CPU — the cost model is

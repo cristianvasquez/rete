@@ -1592,20 +1592,19 @@ pub(crate) fn eval_plan_iter<'q>(
             query,
             ..
         } => {
-            let result = match ctx.rete.service_client() {
-                Some(client) => client.query(endpoint, query),
-                None => Err(format!(
-                    "{endpoint}: no SERVICE client attached to this file handle \
-                     (the host must provide one; the CLI and browser clients do)"
+            let result = match endpoint {
+                ServiceEndpoint::Iri(iri) => call_service(ctx, iri, query),
+                // A variable endpoint is called from the join with the pattern
+                // that binds it (`service_var_join`). Here nothing binds it.
+                ServiceEndpoint::Var(v) => Err(format!(
+                    "SERVICE ?{v}: the endpoint variable is not bound \
+                     (the pattern that binds it must come before the SERVICE block)"
                 )),
             };
             match result {
-                Ok(bindings) => Box::new(bindings_to_rows(ctx, bindings).into_iter()),
-                Err(e) if *silent => {
-                    // SERVICE SILENT failure = a single empty solution mapping.
-                    let _ = e;
-                    Box::new(std::iter::once(ctx.slots.empty_row()))
-                }
+                Ok(rows) => Box::new(rows.into_iter()),
+                // SERVICE SILENT failure = a single empty solution mapping.
+                Err(_) if *silent => Box::new(std::iter::once(ctx.slots.empty_row())),
                 Err(e) => {
                     // The client's message names the endpoint (its contract) —
                     // recorded verbatim, no second prefix.
@@ -2042,6 +2041,104 @@ fn graph_var_walk<'q>(
 /// block's solutions) in this query's slot rows, canonicalizing each term
 /// token so joins compare ids where the term is local. Variables without a
 /// slot (never mentioned outside) are dropped.
+/// One call of a `SERVICE` block: `query` sent to `endpoint` (an IRI, no angle
+/// brackets) through the host's client, the solutions as slot rows.
+fn call_service(ctx: &Ctx, endpoint: &str, query: &str) -> Result<Vec<Row>, String> {
+    match ctx.rete.service_client() {
+        Some(client) => client
+            .query(endpoint, query)
+            .map(|bindings| bindings_to_rows(ctx, bindings)),
+        None => Err(format!(
+            "{endpoint}: no SERVICE client attached to this file handle \
+             (the host must provide one; the CLI and browser clients do)"
+        )),
+    }
+}
+
+/// `l ⋈ SERVICE ?e { … }` (or `l OPTIONAL { SERVICE ?e { … } }`): the left
+/// side is evaluated whole, the block is sent once to each distinct IRI that
+/// `?e` takes there, and each left row joins the solutions of its own
+/// endpoint. The block is sent as written (the left rows are not sent into
+/// it), as for a fixed endpoint.
+///
+/// A left row whose `?e` is unbound or not an IRI, and a failed call, are
+/// errors: without SILENT the first one is recorded and fails the query (no
+/// further endpoint is called); under SILENT the row joins one empty solution,
+/// so it is kept as it is.
+#[allow(clippy::too_many_arguments)]
+fn service_var_join<'q>(
+    ctx: &'q Ctx<'q>,
+    index: &'q GraphIndex,
+    nf: Option<&'q [String]>,
+    l: &'q Plan,
+    var: &'q str,
+    silent: bool,
+    query: &'q str,
+    optional: bool,
+    cond: Option<&'q FExpr>,
+) -> RowIter<'q> {
+    let Some(slot) = ctx.slots.slot(var) else {
+        return Box::new(std::iter::empty());
+    };
+    let left: Vec<Row> = eval_plan_iter(ctx, index, nf, l).collect();
+    // One call per distinct value, in the order of first use. `None` = failed
+    // under SILENT (the row joins the empty solution).
+    let mut answers: std::collections::HashMap<Val, Option<Vec<Row>>> =
+        std::collections::HashMap::new();
+    let mut cache = ExistsCache::new();
+    let mut out: Vec<Row> = Vec::new();
+    for lrow in left {
+        let answer = match lrow[slot].as_ref() {
+            None => Err(format!(
+                "SERVICE ?{var}: the endpoint variable is not bound"
+            )),
+            Some(v) => match answers.get(v) {
+                Some(a) => Ok(a.clone()),
+                None => {
+                    let term = ctx.resolver.str_of(v);
+                    let result = match term.as_deref().and_then(crate::terms::iri_content) {
+                        Some(iri) => call_service(ctx, iri, query),
+                        None => Err(format!(
+                            "SERVICE ?{var}: the value {} is not an IRI",
+                            term.as_deref().unwrap_or("(unknown term)")
+                        )),
+                    };
+                    match result {
+                        Ok(rows) => {
+                            answers.insert(v.clone(), Some(rows.clone()));
+                            Ok(Some(rows))
+                        }
+                        Err(_) if silent => {
+                            answers.insert(v.clone(), None);
+                            Ok(None)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            },
+        };
+        let rows = match answer {
+            Ok(Some(rows)) => rows,
+            Ok(None) => vec![ctx.slots.empty_row()],
+            Err(_) if silent => vec![ctx.slots.empty_row()],
+            Err(e) => {
+                ctx.rete.record_service_error(&e);
+                return Box::new(std::iter::empty());
+            }
+        };
+        let before = out.len();
+        out.extend(
+            rows.iter()
+                .filter_map(|rrow| merge_rows(&lrow, rrow))
+                .filter(|m| cond.is_none_or(|f| f.boolean(ctx, index, m, &mut cache))),
+        );
+        if optional && out.len() == before {
+            out.push(lrow);
+        }
+    }
+    Box::new(out.into_iter())
+}
+
 fn bindings_to_rows(ctx: &Ctx, bindings: Vec<Binding>) -> Vec<Row> {
     bindings
         .into_iter()
@@ -3230,6 +3327,16 @@ fn join_iter<'q>(
     //     2.9 B-triple file and took 40 s and 3.2 GB; the three probe instead.
     //     Past the budget the rows already pulled feed the hash join.
     let mut left_pulled: Option<RowIter<'q>> = None;
+    // `l ⋈ SERVICE ?e { … }`: one call per distinct endpoint that `l` binds.
+    if let Plan::Service {
+        silent,
+        endpoint: ServiceEndpoint::Var(var),
+        query,
+        ..
+    } = r
+    {
+        return service_var_join(ctx, index, nf, l, var, *silent, query, optional, cond);
+    }
     // `l ⋈ GRAPH ?g { … }` with `?g` bound on the left: a lookup of that graph
     // per left row, never a walk of every graph.
     if let Plan::Graph(GraphTarget::Var(gv), inner) = r {

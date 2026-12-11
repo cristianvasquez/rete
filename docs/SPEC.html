@@ -2349,7 +2349,8 @@ engine does no I/O itself; the CLI and browser clients attach HTTP transport)
 and its solutions join on shared variables. <code>SERVICE SILENT</code> degrades a failed
 call to one empty solution per the spec.</li>
 <li><strong>Not supported (rejected with a clear error, never silently mis-evaluated):</strong>
-<code>SERVICE ?var</code> (a variable-bound endpoint). Complex ORDER BY key <em>expressions</em>
+<code>SERVICE ?var</code> when no pattern before the block binds <code>?var</code> (bound, it is
+one call per distinct endpoint). Complex ORDER BY key <em>expressions</em>
 (beyond a bare variable/constant) are also not yet evaluated for ordering.</li>
 </ul>
 <p>The planner's job is to minimize <strong>bytes fetched</strong>, not CPU — the cost model is
