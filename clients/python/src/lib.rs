@@ -75,13 +75,26 @@ impl ServiceClient for HttpServiceClient {
                 "rete-graph (python; SPARQL SERVICE federation)",
             )
             .send_form(&[("query", query)])
+            // ureq's error text already names the URL.
             .map_err(|e| e.to_string())?;
+        // ureq 2 returns 4xx/5xx as `Err`, but a 1xx/3xx it does not follow
+        // (it never re-sends a POST on 307/308) comes back as `Ok` with an
+        // empty body: report the status, not a JSON parse error.
+        let status = resp.status();
+        if !(200..300).contains(&status) {
+            return Err(match resp.header("Location") {
+                Some(location) => format!(
+                    "{endpoint}: HTTP {status} (redirect to {location}; a POST is not sent again)"
+                ),
+                None => format!("{endpoint}: HTTP {status}"),
+            });
+        }
         let mut body = String::new();
         resp.into_reader()
             .take(MAX_SERVICE_RESPONSE)
             .read_to_string(&mut body)
-            .map_err(|e| format!("reading results: {e}"))?;
-        parse_sparql_json_results(&body)
+            .map_err(|e| format!("{endpoint}: reading results: {e}"))?;
+        parse_sparql_json_results(&body).map_err(|e| format!("{endpoint}: {e}"))
     }
 }
 

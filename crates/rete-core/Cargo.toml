@@ -84,8 +84,11 @@ zstd = { workspace = true, optional = true }
 rayon = { version = "1", optional = true }
 # Blocking HTTP(S) range reads (the `http` feature): the reader the CLI, the
 # Python wheels and the R package share. rustls via `tls`, so no system OpenSSL
-# anywhere a native client lands. Never in a wasm build.
-ureq = { version = "2", optional = true, default-features = false, features = ["tls"] }
+# anywhere a native client lands. `native-certs` makes rustls trust the system CA
+# store (rustls-native-certs) instead of a compiled-in root list, so a host whose
+# certificate comes from a local CA (e.g. a Caddy internal CA) is accepted.
+# Never in a wasm build.
+ureq = { version = "2", optional = true, default-features = false, features = ["tls", "native-certs"] }
 
 [dev-dependencies]
 # Property-based testing (tests only — never shipped, so the dep weight and the

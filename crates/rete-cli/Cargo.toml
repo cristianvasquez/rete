@@ -44,10 +44,12 @@ zstd = { workspace = true }
 # Standard SPARQL Results JSON output + the Dataset Card schema (serde derive).
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
-# Blocking HTTP(S) for range requests. The `tls` feature pulls rustls +
-# webpki-roots (pure-Rust, no system OpenSSL) so `query-url`/`summary-url` work
-# against https hosts — S3, GitHub, any CDN — which is the actual deployment story.
-ureq = { version = "2", default-features = false, features = ["tls"] }
+# Blocking HTTP(S) for range requests and SERVICE. `tls` is rustls (pure Rust,
+# no system OpenSSL) so `query-url`/`summary-url` and SERVICE work against https
+# hosts — S3, GitHub, any CDN. `native-certs` makes rustls trust the system CA
+# store (rustls-native-certs) instead of a compiled-in root list, so a host whose
+# certificate comes from a local CA (e.g. a Caddy internal CA) is accepted.
+ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }
 # `rete serve` — the minimal synchronous HTTP server behind the SPARQL endpoint
 # (no async runtime; the engine is synchronous anyway).
 tiny_http = "0.12"

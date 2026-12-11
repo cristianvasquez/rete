@@ -5,9 +5,11 @@
 //! one implementation. The browser engine has its own readers (sync XHR and
 //! `fetch`), which follow the same contract.
 //!
-//! Uses blocking `ureq` with rustls (the `tls` feature), so `http://` and
-//! `https://` both work — the file can live on S3, GitHub, or any CDN that honors
-//! `Range`, which is the format's whole deployment story.
+//! Uses blocking `ureq` with rustls (the `tls` feature) and the system CA store
+//! (the `native-certs` feature), so `http://` and `https://` both work, also
+//! against a host whose certificate comes from a local CA. The file can live on
+//! S3, GitHub, or any CDN that honors `Range`, which is the format's whole
+//! deployment story.
 //!
 //! Remote time is round trips, not bytes, so the reader does three things:
 //!

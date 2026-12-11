@@ -46,8 +46,10 @@ serde_json = "1"
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
 rete-core = { path = "../../crates/rete-core", features = ["compression", "parallel", "http"] }
 # SERVICE federation's HTTP client, mirroring rete-cli (rustls via the `tls`
-# feature — no system OpenSSL anywhere wheels land).
-ureq = { version = "2", default-features = false, features = ["tls"] }
+# feature — no system OpenSSL anywhere wheels land). `native-certs` makes
+# rustls trust the system CA store (rustls-native-certs) instead of only the
+# compiled-in webpki-roots list, so an endpoint with a local CA works.
+ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }
 
 # The fix of chained arithmetic (`a - b + c`); see the root Cargo.toml.
 [patch.crates-io]
