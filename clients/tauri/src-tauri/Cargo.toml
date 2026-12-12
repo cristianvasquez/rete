@@ -24,17 +24,17 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 # The engine, native: no wasm, no 4 GB heap ceiling, real threads.
-rete-core = { path = "../../../crates/rete-core", features = ["parallel"] }
+rete-core = { path = "../../../crates/rete-core", features = ["parallel", "http"] }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 # Blocking HTTP(S) range reads. `tls` pulls rustls (pure Rust, no system
-# OpenSSL), matching how the CLI reaches R2/S3/any CDN. `native-certs` makes
-# rustls trust the system CA store (rustls-native-certs) instead of only the
-# compiled-in webpki-roots list, so a host with a local CA works.
-ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }
+# OpenSSL), matching how the CLI reaches R2/S3/any CDN. The agent starts from
+# `rete_core::http::agent_builder()` (rete-core's `http` feature), which trusts
+# the system CA store and the webpki roots, so a host with a local CA works.
+ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [profile.release]
 codegen-units = 1

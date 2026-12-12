@@ -11,7 +11,7 @@ pub(crate) struct HttpServiceClient;
 
 impl ServiceClient for HttpServiceClient {
     fn query(&self, endpoint: &str, query: &str) -> Result<Vec<Binding>, String> {
-        let agent = ureq::builder()
+        let agent = rete_core::http::agent_builder()
             .timeout(std::time::Duration::from_secs(120))
             .build();
         let resp = agent

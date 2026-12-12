@@ -5,8 +5,8 @@
 //! one implementation. The browser engine has its own readers (sync XHR and
 //! `fetch`), which follow the same contract.
 //!
-//! Uses blocking `ureq` with rustls (the `tls` feature) and the system CA store
-//! (the `native-certs` feature), so `http://` and `https://` both work, also
+//! Uses blocking `ureq` with rustls and [`tls_config`] (the system CA store and
+//! the webpki roots), so `http://` and `https://` both work, also
 //! against a host whose certificate comes from a local CA. The file can live on
 //! S3, GitHub, or any CDN that honors `Range`, which is the format's whole
 //! deployment story.
@@ -48,6 +48,40 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::RangeReader;
+
+/// The TLS configuration of every native HTTP client of rete: the range reader
+/// here, SERVICE federation and the JSON-LD context fetch of the CLI and the
+/// Python client, and the desktop explorer. Built once per process.
+///
+/// The roots are the system CA store and the compiled-in webpki roots. The
+/// system store makes a host whose certificate comes from a local CA work; the
+/// webpki roots keep public hosts working where the system has no CA bundle
+/// (a slim container). A system certificate that does not parse is skipped.
+pub fn tls_config() -> std::sync::Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<std::sync::Arc<rustls::ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            let config = rustls::ClientConfig::builder_with_provider(
+                rustls::crypto::ring::default_provider().into(),
+            )
+            .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+            .expect("the ring provider supports TLS 1.2 and 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            std::sync::Arc::new(config)
+        })
+        .clone()
+}
+
+/// A `ureq` agent builder with [`tls_config`]. Every native HTTP client of
+/// rete starts from this, so they all trust the same roots.
+pub fn agent_builder() -> ureq::AgentBuilder {
+    ureq::AgentBuilder::new().tls_config(tls_config())
+}
 
 /// The largest whole body (a `200` to a range request) the reader keeps and
 /// serves reads from — the same 256 MiB the browser readers keep.
@@ -402,7 +436,7 @@ impl HttpRangeReader {
         headers: Vec<(String, String)>,
         policy: FetchPolicy,
     ) -> std::io::Result<Self> {
-        let agent = ureq::AgentBuilder::new()
+        let agent = agent_builder()
             // Keep a batch's worth of connections open between batches.
             .max_idle_connections(policy.concurrency.max(4) * 2)
             .max_idle_connections_per_host(policy.concurrency)

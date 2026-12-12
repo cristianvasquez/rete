@@ -72,7 +72,7 @@ fn load(iri: &str) -> Result<Option<Vec<u8>>, String> {
 }
 
 fn fetch(iri: &str) -> Result<Vec<u8>, String> {
-    let agent = ureq::builder()
+    let agent = rete_core::http::agent_builder()
         .timeout(std::time::Duration::from_secs(30))
         .build();
     let resp = agent

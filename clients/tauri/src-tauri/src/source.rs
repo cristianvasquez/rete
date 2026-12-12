@@ -21,11 +21,13 @@ pub fn is_url(source: &str) -> bool {
 pub struct HttpRangeReader {
     url: String,
     len: u64,
+    agent: ureq::Agent,
 }
 
 impl HttpRangeReader {
     pub fn open(url: &str) -> anyhow::Result<Self> {
-        let resp = ureq::head(url).call()?;
+        let agent = rete_core::http::agent_builder().build();
+        let resp = agent.head(url).call()?;
         let len = resp
             .header("content-length")
             .and_then(|v| v.parse::<u64>().ok())
@@ -33,6 +35,7 @@ impl HttpRangeReader {
         Ok(Self {
             url: url.to_string(),
             len,
+            agent,
         })
     }
 }
@@ -47,7 +50,7 @@ impl RangeReader for HttpRangeReader {
             return Ok(Vec::new());
         }
         let end = offset + len - 1; // HTTP ranges are inclusive
-        let resp = ureq::get(&self.url)
+        let resp = self.agent.get(&self.url)
             .set("Range", &format!("bytes={offset}-{end}"))
             .call()
             .map_err(std::io::Error::other)?;

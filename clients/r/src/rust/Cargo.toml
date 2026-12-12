@@ -24,7 +24,7 @@ path = 'document.rs'
 extendr-api = '0.8'
 # `http` is rete-core's HTTP(S) range reader, shared with the CLI and the
 # Python client (rustls via ureq's `tls` feature — no system OpenSSL on any
-# platform; the system CA store via `native-certs`).
+# platform; the system CA store via `rete_core::http::tls_config()`).
 rete-core = { path = '../../../../crates/rete-core', features = ['http'] }
 serde_json = '1'
 

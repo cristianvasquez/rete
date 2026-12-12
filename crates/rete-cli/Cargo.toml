@@ -46,10 +46,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 # Blocking HTTP(S) for range requests and SERVICE. `tls` is rustls (pure Rust,
 # no system OpenSSL) so `query-url`/`summary-url` and SERVICE work against https
-# hosts — S3, GitHub, any CDN. `native-certs` makes rustls trust the system CA
-# store (rustls-native-certs) instead of a compiled-in root list, so a host whose
-# certificate comes from a local CA (e.g. a Caddy internal CA) is accepted.
-ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }
+# hosts — S3, GitHub, any CDN. The agents start from
+# `rete_core::http::agent_builder()`, which trusts the system CA store and the
+# webpki roots, so a host whose certificate comes from a local CA is accepted.
+ureq = { version = "2", default-features = false, features = ["tls"] }
 # `rete serve` — the minimal synchronous HTTP server behind the SPARQL endpoint
 # (no async runtime; the engine is synchronous anyway).
 tiny_http = "0.12"
