@@ -80,9 +80,10 @@ jobs:
       ci_tools_version: v2.0-cyanoptera
       build_directory: clients/duckdb
       extra_toolchains: "rust;python3"
-      exclude_archs: "wasm_mvp;wasm_eh;wasm_threads;windows_amd64_mingw;windows_amd64_rtools;linux_amd64_musl"
-      # Fork: osx_amd64 is not opted in. GitHub assigns no Intel macOS runner
-      # to this fork, and the job is cancelled after 15 minutes.
+      # Fork: no macOS build (osx_arm64 excluded, osx_amd64 not opted in).
+      # GitHub often assigns no macOS runner to this fork, and the job is
+      # cancelled after 15 minutes in the queue.
+      exclude_archs: "wasm_mvp;wasm_eh;wasm_threads;windows_amd64_mingw;windows_amd64_rtools;linux_amd64_musl;osx_arm64"
       reduced_ci_mode: ${{ inputs.version != '' && 'disabled' || 'auto' }}
       build_duckdb_shell: false
 
