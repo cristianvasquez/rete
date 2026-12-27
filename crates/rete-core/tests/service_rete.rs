@@ -203,6 +203,32 @@ fn outer_bindings_join_the_file() {
     assert_eq!(got, truth);
 }
 
+/// `SERVICE ?f { … }` where the pattern before the block binds `?f` to the IRI
+/// of a file: the file is opened, as for a fixed IRI, and each row joins the
+/// solutions of its own file.
+#[test]
+fn a_variable_endpoint_that_names_a_file_reads_the_file() {
+    let (a, opens) = a_with(vec![(B.to_string(), build(works()))]);
+    let got = rows(
+        &a,
+        &format!(
+            "SELECT ?n ?w WHERE {{ ?p ex:name ?n . VALUES ?f {{ <{B}> }} \
+             SERVICE ?f {{ ?p ex:wrote ?w }} }}"
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        got,
+        set(&[
+            "\"Ann\" <http://ex/work/a>",
+            "\"Ann\" <http://ex/work/b>",
+            "\"Cy\" <http://ex/work/c>",
+        ])
+    );
+    // One verdict per IRI: the three strategies of `rows` opened it once.
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn a_small_outer_side_is_looked_up_not_scanned() {
     let a = a_over_b();
