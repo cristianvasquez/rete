@@ -81,9 +81,8 @@ jobs:
       build_directory: clients/duckdb
       extra_toolchains: "rust;python3"
       exclude_archs: "wasm_mvp;wasm_eh;wasm_threads;windows_amd64_mingw;windows_amd64_rtools;linux_amd64_musl"
-      # osx_amd64 is opt-in upstream; a release builds every platform, a PR
-      # only the two upstream runs in reduced CI.
-      opt_in_archs: "osx_amd64"
+      # Fork: osx_amd64 is not opted in. GitHub assigns no Intel macOS runner
+      # to this fork, and the job is cancelled after 15 minutes.
       reduced_ci_mode: ${{ inputs.version != '' && 'disabled' || 'auto' }}
       build_duckdb_shell: false
 
