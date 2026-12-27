@@ -1,8 +1,8 @@
 //! `+ -` and `* /` are left-associative (SPARQL 1.1 §17.3): `10 - 2 + 1 - 3`
 //! is `((10 - 2) + 1) - 3`. spargebra 0.3.5 recursed on the right and parsed it
 //! as `10 - (2 + (1 - 3))`, so a chain of these operators gave a wrong number
-//! with no error. The fix is in `vendor/spargebra` (the rules of spargebra
-//! 0.4.8). This test fails if a dependency update brings the old parser back.
+//! with no error. The fix is in `sparql/parser03.rs` (the rules of spargebra
+//! 0.4.8). This test fails if a change brings the old grouping back.
 
 use rete_core::{eval_query, QueryOutput, Rete};
 

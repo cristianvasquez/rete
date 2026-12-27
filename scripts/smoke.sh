@@ -106,6 +106,13 @@ export -f same_content
 
 check "knobs ext = ram" "^same$"        -- bash -c "$B build '$T/g.nt' -o '$T/knobs-ram.rete' --no-pyramid --frequent-objects 4 >/dev/null 2>&1; $B build '$T/g.nt' -o '$T/knobs-ext.rete' --memory-budget-mb 64 --frequent-objects 4 >/dev/null 2>&1; same_content '$T/knobs-ram.rete' '$T/knobs-ext.rete'"
 check_code "tile-kib range" 2 "4..=4096|4096"  -- "$B" build "$T/g.nt" -o "$T/x.rete" --tile-kib 2
+# Automatic memory-bounded fallback when the estimated in-RAM working set
+# exceeds half of available memory; `--in-memory` keeps the build in RAM.
+python3 -c 'import sys; open(sys.argv[1], "w").writelines(f"<http://ex/s{i}> <http://ex/p> \"{i:040d}\" .\n" for i in range(1200))' "$T/auto.nt"
+check "auto bounded fallback" "switching to --memory-budget-mb 64" -- env RETE_AVAILABLE_MEMORY_MB=1 "$B" build "$T/auto.nt" -o "$T/auto.rete"
+check "auto bounded spill"    "spill +: 1 chunk"                   -- "$B" card "$T/auto.rete"
+check "in-memory override"    "^in-ram$" -- bash -c "err=\$(RETE_AVAILABLE_MEMORY_MB=1 '$B' build '$T/auto.nt' --in-memory --no-pyramid -o '$T/auto-ram.rete' 2>&1 >/dev/null) && case \$err in *'switching to --memory-budget-mb'*) echo switched ;; *) echo in-ram ;; esac"
+check_code "in-memory vs budget" 2 "cannot be used with"           -- "$B" build "$T/g.nt" -o "$T/x.rete" --in-memory --memory-budget-mb 64
 
 echo "== full-text index =="
 cat > "$T/text.nq" <<EOF
@@ -120,9 +127,69 @@ check "text-index ext = ram"  "^same$"               -- bash -c "same_content '$
 check "search --contains"     "<http://ex/w1>"       -- "$B" search "$T/text-ext.rete" --contains glucose
 check "scope: named graphs"   "<http://ex/w1/prov>"  -- bash -c "$B build '$T/text.nq' -o '$T/text-all.rete' --text-index --text-index-graphs all --memory-budget-mb 64 >/dev/null 2>&1 && $B search '$T/text-all.rete' --contains created"
 check "scope: exclude"        "covers: .*all but <http://ex/desc>" -- bash -c "$B build '$T/text.nq' -o '$T/text-ex.rete' --text-index --text-index-exclude http://ex/desc >/dev/null 2>&1 && $B search '$T/text-ex.rete' --contains modified 2>&1"
-check "scope: stats kind 11"  "some predicates only" -- "$B" stats "$T/text-ex.rete"
+check "scope: stats kind 12"  "postings with BM25 statistics" -- "$B" stats "$T/text-ex.rete"
+check "scope: stats kind 11"  "some predicates only" -- bash -c "$B build '$T/text.nq' -o '$T/text-ex-legacy.rete' --text-index --text-index-legacy --text-index-exclude http://ex/desc >/dev/null 2>&1 && $B stats '$T/text-ex-legacy.rete'"
 check "scope: repyramid"      "<http://ex/w1/prov>"  -- bash -c "$B repyramid '$T/text.rete' -o '$T/text-rp.rete' --text-index --text-index-graphs all >/dev/null 2>&1 && $B search '$T/text-rp.rete' --contains created"
 check_code "scope: needs --text-index" 2 "required" -- "$B" build "$T/text.nq" -o "$T/x.rete" --text-index-exclude http://ex/desc
+
+echo "== blob section =="
+# A 20 KB "JPEG" (random bytes behind the magic) as a base64 literal, twice.
+PIC="$( (printf '\377\330\377\340'; head -c 20000 /dev/urandom) | base64 -w0)"
+printf '<http://ex/a> <http://ex/img> "%s"^^<http://www.w3.org/2001/XMLSchema#base64Binary> .\n<http://ex/b> <http://ex/img> "%s"^^<http://www.w3.org/2001/XMLSchema#base64Binary> .\n' "$PIC" "$PIC" > "$T/pics.nt"
+check "blobs build"           "triples"              -- "$B" build "$T/pics.nt" -o "$T/pics.rete" --blobs --no-pyramid
+check "blobs info"            "files in a blob section" -- "$B" info "$T/pics.rete"
+check "blobs verify"          "OK|matches"           -- "$B" verify "$T/pics.rete"
+check "blobs blobType"        "image/jpeg"           -- "$B" sparql "$T/pics.rete" "SELECT (<https://w3id.org/rete/fn#blobType>(?d) AS ?t) WHERE { <http://ex/a> <http://ex/img> ?d }"
+check "blobs blobRef"         "off=[0-9]+&len=20004" -- "$B" sparql "$T/pics.rete" "SELECT (<https://w3id.org/rete/fn#blobRef>(?d) AS ?r) WHERE { <http://ex/b> <http://ex/img> ?d }"
+PIC_RE="${PIC:0:40}"; PIC_RE="${PIC_RE//+/\\+}"   # base64 has `+`, a regex metacharacter
+check "blobs answer"          "$PIC_RE"              -- "$B" sparql "$T/pics.rete" "SELECT ?d WHERE { <http://ex/a> <http://ex/img> ?d }"
+check "blobs ext = ram"       "^same$"               -- bash -c "$B build '$T/pics.nt' -o '$T/pics-ext.rete' --blobs --memory-budget-mb 64 >/dev/null 2>&1; same_content '$T/pics.rete' '$T/pics-ext.rete'"
+check "blobs off by default"  "^none$"               -- bash -c "$B build '$T/pics.nt' -o '$T/pics-inline.rete' >/dev/null 2>&1; $B info '$T/pics-inline.rete' | grep -q 'blob section' && echo found || echo none"
+check_code "blobs need 0x08" 1 "needs the 0x08 format" -- env RETE_WRITE_FORMAT=5 "$B" build "$T/pics.nt" -o "$T/x.rete" --blobs
+
+echo "== sealed values =="
+"$B" keygen --seal > "$T/seal.key"
+check "seal key"              "^[0-9a-f]{64}$"       -- cat "$T/seal.key"
+check "seal build"            "triples"              -- "$B" build "$T/pics.nt" -o "$T/sealed.rete" --seal-key "$T/seal.key" --no-pyramid
+check "seal info"             "required features: seal-v1" -- "$B" info "$T/sealed.rete"
+check "seal verify"           "sealed item"          -- "$B" verify "$T/sealed.rete" --key "$T/seal.key"
+check "seal without the key"  "rete/ns#sealed"       -- "$B" sparql "$T/sealed.rete" "SELECT ?d WHERE { <http://ex/a> <http://ex/img> ?d }"
+check "seal blobRef"          "seal=rsl1&slot=0&rel=" -- "$B" sparql "$T/sealed.rete" "SELECT (<https://w3id.org/rete/fn#blobRef>(?d) AS ?r) WHERE { <http://ex/a> <http://ex/img> ?d }"
+check "seal with the key"     "$PIC_RE"              -- "$B" sparql "$T/sealed.rete" --key "$T/seal.key" "SELECT ?d WHERE { <http://ex/a> <http://ex/img> ?d }"
+check "seal ext = ram"        "^same$"               -- bash -c "$B build '$T/pics.nt' -o '$T/sealed-ext.rete' --seal-key '$T/seal.key' --memory-budget-mb 64 >/dev/null 2>&1; same_content '$T/sealed.rete' '$T/sealed-ext.rete'"
+check_code "seal export needs the key" 1 "sealed values" -- "$B" export "$T/sealed.rete" --format nq
+check_code "seal needs 0x08"  1 "needs the 0x08 format" -- env RETE_WRITE_FORMAT=5 "$B" build "$T/pics.nt" -o "$T/x.rete" --seal-key "$T/seal.key"
+
+echo "== sealed predicates (several keys) =="
+"$B" keygen --seal > "$T/seal-staff.key"
+printf '<http://ex/p1> <http://ex/mail> "a@example.org" .\n<http://ex/p2> <http://ex/mail> "b@example.org" .\n<http://ex/p3> <http://ex/mail> "a@example.org" .\n<http://ex/p1> <http://ex/name> "Pat" .\n' > "$T/mail.nt"
+MAIL_FLAGS=(--seal-key "1=$T/seal-staff.key" --seal-predicate http://ex/mail=1)
+check "parts build"           "triples"              -- "$B" build "$T/mail.nt" -o "$T/mail.rete" "${MAIL_FLAGS[@]}" --no-pyramid
+check "parts info"            "seal-literals-v1"    -- "$B" info "$T/mail.rete"
+check "parts without the key" "rete/ns#sealed"      -- "$B" sparql "$T/mail.rete" "SELECT ?e WHERE { <http://ex/p1> <http://ex/mail> ?e }"
+check "parts name stays open" "Pat"                 -- "$B" sparql "$T/mail.rete" "SELECT ?n WHERE { <http://ex/p1> <http://ex/name> ?n }"
+check "parts with the key"    "a@example.org"       -- "$B" sparql "$T/mail.rete" --key "$T/seal-staff.key" "SELECT ?e WHERE { <http://ex/p1> <http://ex/mail> ?e }"
+check "parts constant lookup" "http://ex/p2"         -- "$B" sparql "$T/mail.rete" --key "$T/seal-staff.key" "SELECT ?s WHERE { ?s <http://ex/mail> \"b@example.org\" }"
+check "parts filter"          "http://ex/p3"         -- "$B" sparql "$T/mail.rete" --key "$T/seal-staff.key" "SELECT ?s WHERE { ?s <http://ex/mail> ?e FILTER(STRSTARTS(?e, \"a@\")) }"
+check "parts verify"          "sealed item"         -- "$B" verify "$T/mail.rete" --key "$T/seal-staff.key"
+check "parts ext = ram"       "^same$"              -- bash -c "$B build '$T/mail.nt' -o '$T/mail-ext.rete' --seal-key '1=$T/seal-staff.key' --seal-predicate http://ex/mail=1 --memory-budget-mb 64 >/dev/null 2>&1; same_content '$T/mail.rete' '$T/mail-ext.rete'"
+check_code "parts need a key"  1 "need a key"       -- "$B" build "$T/mail.nt" -o "$T/x.rete" --seal-predicate http://ex/mail=1
+check_code "parts refuse an IRI" 1 "only literals can be sealed" -- bash -c "printf '<http://ex/p9> <http://ex/mail> <mailto:x@example.org> .\n' | cat '$T/mail.nt' - > '$T/mail-bad.nt'; $B build '$T/mail-bad.nt' -o '$T/x.rete' --seal-key '1=$T/seal-staff.key' --seal-predicate http://ex/mail=1"
+
+echo "== age (whole-file encryption) =="
+"$B" keygen --age > "$T/age.id"
+check "age keygen"            "^AGE-SECRET-KEY-1[0-9A-Z]+$" -- cat "$T/age.id"
+check "age keygen recipient"  "^# public key: age1" -- cat "$T/age.id"
+AGE_R="$(sed -n 's/^# public key: //p' "$T/age.id")"
+check "age encrypt"           "encrypted"            -- "$B" encrypt "$T/pics-inline.rete" -r "$AGE_R" -o "$T/pics.rete.age"
+check "age magic"             "^age-encryption.org/v1$" -- head -n 1 "$T/pics.rete.age"
+check "age sparql"            "$PIC_RE"              -- "$B" sparql "$T/pics.rete.age" --identity "$T/age.id" "SELECT ?d WHERE { <http://ex/a> <http://ex/img> ?d }"
+check_code "age needs an identity" 1 "[-][-]identity"    -- "$B" sparql "$T/pics.rete.age" "SELECT ?d WHERE { <http://ex/a> <http://ex/img> ?d }"
+check "age decrypt"           "decrypted"            -- "$B" decrypt "$T/pics.rete.age" --identity "$T/age.id" -o "$T/pics-back.rete"
+check "age decrypt = plain"   "^same$"               -- bash -c "cmp -s '$T/pics-inline.rete' '$T/pics-back.rete' && echo same || echo differ"
+check "age build --encrypt-to" "^kept$"              -- bash -c "$B build '$T/pics.nt' -o '$T/built.rete.age' --encrypt-to '$AGE_R' --no-pyramid >/dev/null 2>&1; ls '$T' | grep -q plain && echo left || echo kept"
+check "age passphrase"        "encrypted"            -- env RETE_SMOKE_PASS=smoke-test "$B" encrypt "$T/pics-inline.rete" --passphrase-env RETE_SMOKE_PASS -o "$T/pics-pw.rete.age"
+check "age passphrase read"   "$PIC_RE"              -- env RETE_SMOKE_PASS=smoke-test "$B" sparql "$T/pics-pw.rete.age" --passphrase-env RETE_SMOKE_PASS "SELECT ?d WHERE { <http://ex/a> <http://ex/img> ?d }"
 
 echo "== validate =="
 check "validate ok"    "valid: 5"       -- "$B" validate "$T/g.nt"
@@ -348,6 +415,14 @@ check "sparql type-error warning" "warning: CONTAINS received an IRI as argument
 # shellcheck disable=SC2016  # $0/$1/$2 belong to the inner sh -c, not this shell
 check "warning off stdout" "^0 lines$" -- sh -c 'printf "%s lines" "$("$0" sparql "$1" "$2" 2>/dev/null | grep -c warning)"' "$B" "$T/g.rete" "$WQ"
 check "sparql json warnings" '"argKind": "iri"' -- "$B" sparql "$T/g.rete" "$WQ" --json
+# Local editing: the edits live in a SQLite sidecar, queries read both, and a
+# snapshot compiles them into a new file. The base is never written.
+cp "$T/g.rete" "$T/edit.rete"
+check "local update" "2 quad change" -- "$B" local update "$T/edit.rete" "PREFIX e: <http://ex/> DELETE DATA { e:Alice e:knows e:Bob } ; INSERT DATA { e:Alice e:knows e:Carol }"
+check "local query" "Carol" -- "$B" local query "$T/edit.rete" "PREFIX e: <http://ex/> SELECT ?y WHERE { e:Alice e:knows ?y }"
+check "local base untouched" "^same$" -- bash -c "cmp -s '$T/g.rete' '$T/edit.rete' && echo same"
+check "local snapshot" "Carol" -- bash -c "$B local snapshot '$T/edit.rete' -o '$T/edited.rete' && $B sparql '$T/edited.rete' 'PREFIX e: <http://ex/> SELECT ?y WHERE { e:Alice e:knows ?y }'"
+check_code "local limit" 1 "rete local snapshot" -- env RETE_LOCAL_MAX_EDITS=1 "$B" local query "$T/edit.rete" "ASK {}"
 check "cost"       "lazy query open|summary overview" -- "$B" cost "$T/g.rete" "PREFIX e: <http://ex/> SELECT ?y WHERE { e:Alice e:knows ?y }"
 check "cost json"  '"current_engine_access": "lazy-tiles"' -- "$B" cost "$T/g.rete" "PREFIX e: <http://ex/> SELECT ?y WHERE { e:Alice e:knows ?y }" --json
 check "cost lazy open" '"lazy_query_open"' -- "$B" cost "$T/g.rete" "PREFIX e: <http://ex/> SELECT ?y WHERE { e:Alice e:knows ?y }" --json
@@ -376,6 +451,12 @@ check "cypher iri label" "http://ex/app" -- "$B" cypher "$T/deps.rete" 'MATCH (a
 check "cypher json" '"bindings"' -- "$B" cypher "$T/deps.rete" "MATCH (a:Application) RETURN a" --json
 # A query outside the subset must fail cleanly (no panic).
 check "cypher reject" "not supported|Cypher error" -- bash -c "$B cypher '$T/deps.rete' 'CREATE (a) RETURN a'; true"
+
+echo "== gql (names read from the file, translated to SPARQL) =="
+check "gql label" "http://ex/app" -- "$B" gql "$T/deps.rete" "MATCH (a:Application) RETURN a"
+check "gql reach" "http://ex/web" -- "$B" gql "$T/deps.rete" "MATCH (a)-[:DEPENDS_ON]->+(b) WHERE b = <http://ex/log4x> RETURN DISTINCT a"
+check "gql to-sparql" "<http://ex/dependsOn>" -- "$B" gql "$T/deps.rete" "MATCH (a)-[:dependsOn]->(b) RETURN b" --to-sparql
+check "gql unknown name" "no edge label named" -- bash -c "$B gql '$T/deps.rete' 'MATCH (a)-[:nope]->(b) RETURN b' 2>&1; true"
 
 echo "== federate (union across sharded files + routing) =="
 # Two shards that each independently yield complete rows for the query: shard A
@@ -510,6 +591,35 @@ check "verify tamper"  "FAILED|mismatch"       -- bash -c "$B verify '$T/bad.ret
 # A truncated file must also be rejected without panicking.
 check "verify trunc"   "FAILED|mismatch|Error|malformed" -- bash -c "head -c 80 '$T/g.rete' > '$T/trunc.rete'; $B verify '$T/trunc.rete'; true"
 check "missing file"   "rror|not found|No such"  -- bash -c "$B info '$T/nope.rete'; true"
+
+echo "== format 0.9 architecture =="
+mkdir -p "$T/assets09"
+printf '\211PNG\r\n\032\n0123456789abcdef' > "$T/assets09/icon.png"
+cat > "$T/arch09.nt" <<EOF
+<http://ex/s1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex/Site> .
+<http://ex/s1> <http://ex/score> "42.5"^^<http://www.w3.org/2001/XMLSchema#decimal> .
+<http://ex/s1> <http://ex/link> <http://ex/s2> .
+<http://ex/s1> <http://www.opengis.net/ont/geosparql#asWKT> "POINT(2.35 48.85)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .
+<http://ex/s1> <http://ex/vec> "[1.0,0.0,0.0,0.0]"^^<https://w3id.org/rete/ns#vector> .
+<http://ex/s1> <http://ex/icon> "icon.png"^^<https://w3id.org/rete/ns#file> .
+<http://ex/s2> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex/Site> .
+<http://ex/s2> <http://ex/score> "10.0"^^<http://www.w3.org/2001/XMLSchema#decimal> .
+<http://ex/s2> <http://ex/link> <http://ex/s1> .
+<http://ex/s2> <http://www.opengis.net/ont/geosparql#asWKT> "POINT(-74.00 40.71)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .
+<http://ex/s2> <http://ex/vec> "[0.0,1.0,0.0,0.0]"^^<https://w3id.org/rete/ns#vector> .
+EOF
+check "0.9 combined build"  "triples"      -- "$B" build "$T/arch09.nt" -o "$T/arch09.rete" --no-pyramid \
+  --typed-values --dict-codec fsst --dict-chunk-kib 4 --spatial-index --vector-index \
+  --csr --blobs-dir "$T/assets09" --subject-layout shape --permutations 2
+check "0.9 verify"          "OK .*format 0x09" -- "$B" verify "$T/arch09.rete"
+check "0.9 typed filter"    "ex/s1"        -- "$B" sparql "$T/arch09.rete" \
+  "SELECT ?s WHERE { ?s <http://ex/score> ?v FILTER(?v > 20.0) }"
+check "0.9 spatial filter"  "ex/s1"        -- "$B" sparql "$T/arch09.rete" \
+  'PREFIX geof: <http://www.opengis.net/def/function/geosparql/> SELECT ?s WHERE { ?s <http://www.opengis.net/ont/geosparql#asWKT> ?g FILTER(geof:sfIntersects(?g, "POLYGON((2.0 48.0, 3.0 48.0, 3.0 49.0, 2.0 49.0, 2.0 48.0))"^^<http://www.opengis.net/ont/geosparql#wktLiteral>)) }'
+check "0.9 vector nearest"  "ex/s1"        -- "$B" sparql "$T/arch09.rete" \
+  'SELECT ?s WHERE { (?s ?sc) <https://w3id.org/rete/fn#nearest> ("[1.0,0.0,0.0,0.0]" 1) }'
+check "0.9 edges csr 64"    "^[0-9]"       -- "$B" edges "$T/arch09.rete" --csr --index-width 64
+check "0.9 blob --list"     "image/png"    -- "$B" blob "$T/arch09.rete" --list
 
 echo "== examples/*.rete =="
 # Each example source has its .rete next to it: it opens with this rete and is what its source builds (content hash).

@@ -71,6 +71,12 @@ class FsspecReader:
 g = rete.open(reader=FsspecReader("s3://my-bucket/data.rete"))
 ```
 
+## The graph as integers
+
+`g.edges()`, `g.csr()`, `g.edge_chunks()`, `g.query_edges()` and `g.node_terms()` give
+a graph to numpy, SciPy, NetworkX or PyTorch Geometric as integer arrays with no
+term decoded, locally or over HTTP ranges. See [The graph as integers](edges.md).
+
 ## Query
 
 ```python
@@ -140,6 +146,41 @@ Embed your own with `Builder.example()` (rich: title + question + SPARQL) or
 over the file's ontology, so it works over lazy remote files without
 materializing anything. See [Reasoning & coherence](reasoning.md).
 
+### Limits
+
+Every call that runs a query takes `limits=`: `query`, `query_raw`, `query_df`,
+`gql`, `gql_df`, `LocalGraph.query` (and its `_raw` and `_df`) and
+`rete.federate`. It is a dict with any of the four budgets of
+[`rete sparql`](sparql.md#limits), the same keys as the `limits` of the
+[edge calls](edges.md#remote-files-and-limits):
+
+| Key | Bounds |
+|---|---|
+| `max_rows_held` | rows one intermediate result may hold (a join's build side, a sort, the groups of an aggregate) |
+| `max_fetch_bytes` | bytes read from a lazily opened file for this query, over the network or from disk |
+| `timeout` | seconds |
+| `max_result_rows` | rows of the answer (SELECT rows, CONSTRUCT triples) |
+
+```python
+try:
+    rows = g.query(q, limits={"timeout": 30, "max_fetch_bytes": 512 << 20})
+except rete.QueryBudgetError as e:
+    print(e.budget, e.limit, e.reached)   # e.g. max_fetch_bytes 536870912 540000000
+```
+
+A query that runs past a limit is stopped and returns nothing in part.
+`rete.QueryBudgetError` is a `ValueError` (the edge calls always raised
+`ValueError` for a spent budget), but a class of its own: catch it before
+`ValueError` to tell it from a query that does not parse. `budget` is the key,
+`limit` and `reached` are in that key's unit (seconds for `timeout`; the check
+runs per batch, so `reached` can be a little past `limit`). An unknown key is a
+plain `ValueError`. With `rete.federate` the limits bound the whole federation
+(see [Federated queries](federation.md#limits)); the bytes of opening a source
+are charged only when `federate` opens it itself, not for an open `Graph` you
+pass. Limits stop a query in the Pyodide wheels too, which cannot unwind: the
+engine marks the query stopped and returns the same error, and `timeout` works
+there (the Pyodide build has a clock).
+
 ### Union default graph
 
 `g.query(q, union_default_graph=True)` (also `query_raw` and `query_df`) lets a
@@ -148,11 +189,103 @@ stored in several graphs counting once. It is not standard SPARQL, so it is off
 by default; a `FROM` in the query still wins. See
 [Union default graph](sparql.md#union-default-graph) for what it costs.
 
+### GQL
+
+`g.gql(q)` runs a GQL read query (`MATCH … RETURN …`) and returns the same
+rows as `query()`. `gql_df()` returns a DataFrame, and `gql_to_sparql()`
+returns the SPARQL it becomes. Labels, edge labels and properties are looked
+up in the file by local name. See [GQL](gql.md).
+
+```python
+g.gql("MATCH (p:Person)-[:knows]->(f) RETURN p.name AS who, count(f) AS friends")
+```
+
 ### Federation
 
 SPARQL 1.1 `SERVICE` works out of the box: join a `.rete` file against any
 public SPARQL endpoint (Wikidata, DBpedia, …) in one query. See
 [Federated queries](federation.md).
+
+To run one query over several `.rete` files, use `rete.federate`. Sources are
+open graphs or anything `rete.open` takes:
+
+```python
+fed = rete.federate([rete.open("a.rete"), "https://example.org/b.rete"], query)
+fed.result    # merged rows, shaped like Graph.query()
+fed.sources   # per source: name, pruned, contributed
+```
+
+Every source is opened up front and kept for the whole call, unlike the command,
+which opens one at a time: they are all resident together, each with its handle and
+the caches its query faults in, and a graph built from bytes is whole in memory. For
+many or large sources, use `rete federate` or federate a few at a time.
+
+It is the same union federation as `rete federate`: no joins across sources; a
+`SELECT` is a bag (a source's own repeated rows are kept, and the same row from
+several sources counts once under `DISTINCT`, as the sum with `disjoint=True`, else
+as its largest count; see [Duplicate rows](federation.md#duplicate-rows));
+`ORDER BY`, `LIMIT` and `OFFSET` apply to the merged rows; `COUNT` and `SUM`
+merge only with `disjoint=True`; what cannot merge raises `ValueError`. See
+[Federated queries](federation.md#solution-modifiers-and-aggregates).
+
+## Edit a local file: `open_local`
+
+`rete.open_local(path)` edits a local `.rete` with SPARQL Update without
+changing it. It is the same code as `rete local` in the CLI: the base file stays
+as it is, and the edits go to `<file>.sqlite` beside it, so Python, the CLI and
+a Rust program can edit one file at the same time and no committed update is
+lost.
+
+```python
+import rete_graph as rete
+
+g = rete.open_local("graph.rete")
+g.update("INSERT DATA { <urn:counter> <urn:n> 0 }")      # UpdateReceipt(inserted=1, deleted=0)
+g.update("""DELETE { <urn:counter> <urn:n> ?o } INSERT { <urn:counter> <urn:n> ?n }
+            WHERE { <urn:counter> <urn:n> ?o . BIND(?o + 1 AS ?n) }""")
+g.query("SELECT ?n WHERE { <urn:counter> <urn:n> ?n }")  # same rows as Graph.query
+view = g.snapshot()                  # an ordinary read-only Graph, pinned now
+g.export("published.rete")           # a new standalone file; never overwrites
+```
+
+- One `update()` is one transaction: all of its operations, or none. The write
+  lock is taken before the `WHERE` is read, so concurrent increments do not lose
+  updates. The receipt counts quads that entered and left the dataset.
+- `query()`, `query_raw()` and `query_df()` take the same arguments and return
+  the same types as on `Graph`, each on a fresh snapshot of the latest
+  committed state. `snapshot()` is the same thing kept: later updates, by
+  anyone, do not change it.
+- A snapshot describes the edited view, not the base. `quads` and `info()`
+  count the visible statements (the base's, plus those the edits add, minus
+  those they delete), and `view_id()` names the view: a hash of the base's
+  content hash and the committed edits. It changes whenever an edit changes
+  what a query sees, and every process that opens the same base and sees the
+  same edits computes the same value. Edits that cancel out (a quad inserted,
+  then deleted) leave no row in the sidecar: the count and `view_id()` are the
+  base's again, and `view_id()` equals `content_hash()`. Key caches on
+  `view_id()`. `content_hash()` stays the hash of the base file's bytes, since
+  the edits are not bytes of any file; `terms` is the base's plus the terms
+  the edits introduce, and does not drop a term the edits leave unused.
+- A bad update raises `ValueError` and commits nothing. A database still
+  locked by another process after 5 s raises `rete.BusyError` (a
+  `RuntimeError`); retry it. Reaching the edit limit below raises
+  `rete.EditLimitError` (also a `RuntimeError`): retrying cannot help, so
+  `export()` the edits and edit that file. Anything else (a base file
+  replaced since the edits began, I/O) is a plain `RuntimeError`.
+- The graph is not loaded. A query reads the base as `rete.open` reads a file
+  (lazily above 1 MiB) with the committed edits laid over it; only the edits
+  are held in memory, about 0.5 KiB per edited quad. A sidecar holds at most
+  `RETE_LOCAL_MAX_EDITS` edited quads (default 2,000,000); past that, queries
+  and updates that add edits raise `EditLimitError`, and `export()` still
+  compiles them into a new file to edit instead.
+- It needs a local filesystem with file locking, not a network share. Handles
+  can be shared between threads; the GIL is released while they work. Use the
+  `spawn` start method with `multiprocessing`.
+- Not available in the Pyodide wheels (no SQLite file locking):
+  `open_local` raises `ImportError` there.
+- `export()` streams the visible quads into the memory-bounded builder: a new
+  file with query indexes, without the card, text index or pyramid (re-card
+  or rebuild it if you need those). Without edits it copies the base.
 
 ## Build `.rete` files from Python
 
@@ -200,6 +333,61 @@ tiered starter-query library — from the same code `rete build --card` runs, so
 the same graph yields a byte-identical card. It is opt-in: derivation walks the
 graph twice more, and the default keeps writing exactly the bytes it always did.
 
+### Stored files
+
+`blobs` is `rete build --blobs[=MIN]`: every `xsd:base64Binary` object of at
+least MIN decoded bytes goes into the file's blob section, raw and once per
+content, so a page can read it with one HTTP range request
+(`fn:blobRef`, see [rete build](cli.md)). Queries return the same literals.
+`True` means 16 KiB, a number sets MIN, and it is off by default. The build
+record keeps MIN.
+
+```python
+rete.build(nt_text, blobs=True)
+rete.Builder().add_file("photos.nt").blobs(1024).export("photos.rete")
+```
+
+### Sealed values
+
+`seal_key` is `rete build --seal-key`: 64 hex characters (or 32 bytes). Every canonical
+`xsd:base64Binary` object is encrypted into the blob section. `open(..., keys=[...])`
+reads it back: the keys belong to the graph that call returns, so two graphs with
+different keys work in one process. A key that fits no slot raises at open, a sealed
+item that does not open makes the call that reads it raise `RuntimeError` naming the
+item, and a value that cannot be sealed raises `ValueError` from the build. Without the
+key, values come back as `rete:sealed` terms. See [Sealed values](sealed.md).
+
+```python
+data = rete.build(nt_text, seal_key=key_hex)           # or Builder().seal_key(key_hex)
+g = rete.open(data, keys=[key_hex])
+```
+
+To seal the values of chosen predicates, each under its own key, give the whole plan:
+
+```python
+data = rete.build(
+    nt_text,
+    seal_keys={0: k0, 1: k1},                          # slot number to key
+    seal_predicates={"http://schema.org/email": 1},    # predicate IRI to slot
+    seal_base64=0,                                     # None leaves other base64 in clear
+)                                                      # or Builder().seal_plan(keys, predicates, base64)
+g = rete.open(data, keys=[k0, k1])                     # a slot without its key reads as rete:sealed terms
+```
+
+### Encrypted files
+
+`open(source, identity=..., passphrase=...)` opens an **age-encrypted** `.rete.age` ([Encrypted
+files](encrypted-files.md)), from bytes, a path or a URL. `identity` is an `AGE-SECRET-KEY-1...`
+string (the text of an identity file works) or a list of them; `passphrase` is for a file
+encrypted to one. They belong to the graph the call returns. A path or URL is read by range: only
+the 64 KiB chunks a query touches are fetched and decrypted. Without a key `open` raises
+`RuntimeError`, naming the reason (no identity, a failed MAC, a damaged chunk, a truncation, an
+armored file). A sealed file inside an age file needs `identity` and `keys`.
+
+```python
+g = rete.open("https://host/data.rete.age", identity="AGE-SECRET-KEY-1...")
+```
+
 ### Jelly
 
 Jelly (`.jelly`) is a binary RDF format, so it goes in as `bytes`, not text:
@@ -214,15 +402,24 @@ The same `--quoted-triple-syntax` vocabulary and defaults as the CLI (see
 
 **Reading.** In Turtle and TriG, `<< s p o >>` is a quoted triple under
 RDF-star and a *reifier* under RDF 1.2 — the same bytes, two graphs — so the
-build calls take `quoted_triple_syntax`: `"rdf-star"` (the default, what every
-earlier release read) or `"rdf12"` (`<<( s p o )>>` triple terms, `<< … >>`
-reifiers, `{| … |}` annotations, `"…"@lang--dir` literals). N-Triples, N-Quads
-and RDF/XML ignore it. `"trig"` is a format too, and `.trig` a known suffix.
+build calls take `quoted_triple_syntax`: `"rdf12"` (the default since 0.8.0:
+`<<( s p o )>>` triple terms, `<< … >>` reifiers, `{| … |}` annotations,
+`"…"@lang--dir` literals) or `"rdf-star"` (what earlier releases read by
+default). N-Triples, N-Quads and RDF/XML ignore it. `"trig"` is a format too, and
+`.trig` a known suffix. With the argument left out, a Turtle/TriG source that
+uses `<< s p o >>` and has no `VERSION` directive raises a `UserWarning`.
 
 ```python
-g = rete.open(rete.build(ttl_text, "ttl", quoted_triple_syntax="rdf12"))
-rete.Builder().add_file("dump.trig", quoted_triple_syntax="rdf12").run()
+g = rete.open(rete.build(ttl_text, "ttl"))
+rete.Builder().add_file("dump.trig", quoted_triple_syntax="rdf-star").run()
 ```
+
+**Querying.** `Graph.query()`, `query_raw()`, `query_df()`, `LocalGraph.update()` and
+`rete.federate()` read `<< s p o >>`, `~ r` and `{| … |}` as SPARQL 1.2 reifiers
+(sugar for `?r rdf:reifies <<( s p o )>>`, which is what a file built from RDF 1.2
+input holds). For a file built with `quoted_triple_syntax="rdf-star"`, pass
+`quoted_triple_syntax="rdf-star"` to the same calls, or start the query with
+`VERSION "1.1"`. `<<( s p o )>>` is a triple term under both.
 
 **Writing.** `Graph.to_nquads()` spells a quoted triple as the RDF 1.2 triple
 term `<<( s p o )>>` by default, which Oxigraph/pyoxigraph 0.5 and Jena 5 load;
@@ -250,7 +447,8 @@ g.text_search("volcano")      # full-text; needs a file built with --text-index
 g.info()                      # {"quads": ..., "terms": ..., "pyramidLevels": ...}
 g.quads, g.terms              # header counts, as properties
 g.graph_names()               # named graphs in a dataset
-g.content_hash()              # blake3-16 hex — a stable cache key
+g.content_hash()              # blake3-16 hex of the file's bytes
+g.view_id()                   # blake3-16 hex — a stable cache key (see below)
 ```
 
 ## SHACL validation
@@ -359,7 +557,11 @@ any CORS-enabled host.
   not call into the engine (it can hang). With `multiprocessing`, use the
   `spawn` or `forkserver` start method.
 - Errors surface as ordinary exceptions: `ValueError` for bad SPARQL or RDF
-  input, `RuntimeError` for I/O and format problems.
+  input, `RuntimeError` for I/O and format problems; `rete.BusyError` (a
+  `RuntimeError`) when a local edit could not get the write lock,
+  `rete.EditLimitError` (a `RuntimeError`) when the edits reached their limit,
+  and `rete.QueryBudgetError` (a `ValueError`) when a query ran past a `limits=`
+  budget.
 
 ## Feature matrix
 
@@ -371,19 +573,23 @@ any CORS-enabled host.
 | Custom reader objects | ✅ | `open(reader=...)` — fsspec/S3 |
 | OWL 2 QL reasoned queries | ✅ | `query(..., reason=True)` |
 | Union default graph | ✅ | `query(..., union_default_graph=True)` |
+| GQL read queries | ✅ | `gql()`, `gql_df()`, `gql_to_sparql()` |
 | `SERVICE` federation | ✅ | host-injected HTTP client |
 | Build from RDF text / rdflib objects | ✅ | `build()`, `Builder` |
 | Dataset Card: embed + read back | ✅ | `Builder.card()`, `Graph.card()` (ranged on remote) |
 | Dataset Card: derive the profile | ✅ | `Builder.derive_card()` — opt-in; identical to `rete build --card` |
 | Example queries in the file | ✅ | `Builder.example()`, `Graph.examples()` |
 | Build options: pyramid algo, text index | ✅ | `Builder.pyramid()/text_index()/type_predicate()` |
+| Stored files (blob section) | ✅ 0.8.1 | `build(..., blobs=)`, `Builder.blobs()` |
+| Sealed values | ✅ 0.9.0 | `build(..., seal_key=)`, `Builder.seal_key()`, `open(..., keys=)` |
+| Encrypted files (age) | ✅ 0.9.0 | `open(..., identity=, passphrase=)` |
 | Schema profile, prefix & text search | ✅ | `schema()`, `prefix_search()`, `text_search()` |
 | pandas DataFrames | ✅ | `query_df()`, `[pandas]` extra |
 | Browser Python (Pyodide) | ✅ 0.2.0 | JupyterLite / marimo WASM; no SERVICE, sequential fetches |
 | SHACL validation | ✅ 0.2.2 | `shacl()` — lazy over shape targets |
 | Reachability / communities / provenance (`why`) | ⏳ | planned bindings |
-| Multi-shard federated open | ⏳ | planned |
-| Writes / SPARQL UPDATE | — | `.rete` is immutable; use [`rete serve`](cli.md) |
+| Writes / SPARQL UPDATE | ✅ local files | `open_local()` edits through a SQLite sidecar; a `.rete` itself is immutable. Not on Pyodide |
+| Federation over several files | ✅ | `rete.federate()`; R, Java and JavaScript have `rete_federate()`, `Rete.federate` and `federate()` |
 
 ## For contributors
 

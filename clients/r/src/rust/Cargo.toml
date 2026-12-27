@@ -6,7 +6,7 @@ name = 'rete'
 publish = false
 version = '0.1.0'
 edition = '2021'
-rust-version = '1.87'
+rust-version = '1.89'
 
 [lib]
 # staticlib is what R's Makevars links; rlib lets the `document` metadata bin
@@ -39,7 +39,3 @@ rete-core = { path = '../../../../crates/rete-core', features = ['http', 'parall
 [profile.release]
 lto = true
 codegen-units = 1
-
-# The fix of chained arithmetic (`a - b + c`); see the root Cargo.toml.
-[patch.crates-io]
-spargebra = { path = "../../../../vendor/spargebra" }

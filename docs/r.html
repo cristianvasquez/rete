@@ -552,7 +552,7 @@ footer { width:min(1320px,100%); margin:0 auto; padding:1rem 2.2rem 3rem; color:
   <nav class="sidebar" aria-label="Documentation">
     <a class="brand" href="index.html">rete</a>
     <p class="tagline">Cloud-native, range-queryable RDF graph files</p>
-    <p class="meta"><span class="ver">v0.7.11</span> <a href="https://github.com/caviri/rete">caviri/rete</a></p>
+    <p class="meta"><span class="ver">v0.9.1</span> <a href="https://github.com/caviri/rete">caviri/rete</a></p>
     <ul>
         <li><details class="nav-section" open><summary class="nav-h">Start here</summary><ul>
         <li><a href="index.html">Overview</a></li>
@@ -570,6 +570,7 @@ footer { width:min(1320px,100%); margin:0 auto; padding:1rem 2.2rem 3rem; color:
         </ul></details></li>
         <li class="nav-group"><details data-nav-page="query-and-analyze.md"><summary>Query and analyze</summary><ul class="nav-sub"><li><a href="query-and-analyze.html">Overview</a></li>
         <li><a href="graph-algorithms.html">Graph algorithms</a></li>
+        <li><a href="edges.html">The graph as integers</a></li>
         <li><a href="star-joins.html">Star joins</a></li>
         <li><a href="federation.html">Federation</a></li>
         <li><a href="reasoning.html">Reasoning</a></li>
@@ -593,6 +594,7 @@ footer { width:min(1320px,100%); margin:0 auto; padding:1rem 2.2rem 3rem; color:
         <li><details class="nav-section" open><summary class="nav-h">Reference</summary><ul>
         <li><a href="cli.html">CLI</a></li>
         <li><a href="sparql.html">SPARQL support</a></li>
+        <li><a href="gql.html">GQL</a></li>
         <li class="nav-group"><details data-nav-page="reference.md"><summary>API and technical reference</summary><ul class="nav-sub"><li><a href="reference.html">Overview</a></li>
         <li><a href="SPEC.html">File format</a></li>
         <li><a href="rust-api.html">Rust API</a></li>
@@ -628,7 +630,7 @@ path, an HTTP(S) URL, or a raw vector</strong> and queries it with SPARQL, retur
 ordinary data frames — remote files are read lazily over HTTP <code>Range</code>
 requests, so a selective query over a multi-GB file fetches kilobytes, never
 the file.</p>
-<pre><code class="language-r"># Straight from GitHub — needs Rust ≥ 1.87 on PATH (https://rustup.rs):
+<pre><code class="language-r"># Straight from GitHub — needs Rust ≥ 1.89 on PATH (https://rustup.rs):
 install.packages("remotes")
 remotes::install_github("caviri/rete", subdir = "clients/r", build = FALSE)
 
@@ -693,6 +695,13 @@ until it returns, as before.</p>
 <p><code>rete_stats()</code> reports the physical traffic since open — the number that
 makes the lazy story visible: a selective query over a multi-hundred-MB
 remote file typically fetches well under 1% of it.</p>
+<h2 id="gql">GQL</h2>
+<p><code>rete_gql(g, q)</code> runs a GQL read query (<code>MATCH … RETURN …</code>) and returns the
+same <code>data.frame</code> as <code>rete_query()</code>. <code>rete_gql_to_sparql()</code> returns the SPARQL
+it becomes. Labels, edge labels and properties are looked up in the file by
+local name. See <a href="gql.html">GQL</a>.</p>
+<pre><code class="language-r">rete_gql(g, "MATCH (p:Person)-[:knows]-&gt;(f) RETURN p.name AS who, count(f) AS friends")
+</code></pre>
 <h2 id="reasoning">Reasoning</h2>
 <pre><code class="language-r">rete_query(g, query, reason = TRUE)
 </code></pre>
@@ -755,16 +764,64 @@ Text with <code>"jelly"</code> is an error.</p>
 <code>rete build --quoted-triple-syntax</code>:</p>
 <pre><code class="language-r">ttl &lt;- '@prefix ex: &lt;http://example.org/&gt; .
 ex:alice ex:says &lt;&lt;( ex:bob ex:knows ex:carol )&gt;&gt; .'
-g &lt;- rete_open(rete_build(ttl, "ttl", quoted_triple_syntax = "rdf12"))
+g &lt;- rete_open(rete_build(ttl, "ttl"))
 </code></pre>
-<p><code>"rdf-star"</code> (the default) reads what every earlier release read; <code>"rdf12"</code>
-reads <code>&lt;&lt;( s p o )&gt;&gt;</code> triple terms, <code>&lt;&lt; … &gt;&gt;</code> reifiers and <code>{| … |}</code>
-annotations. N-Triples, N-Quads and RDF/XML ignore it. <code>rete_card(g)$signals$quoted_triples</code>
+<p><code>"rdf12"</code> (the default since 0.8.0) reads <code>&lt;&lt;( s p o )&gt;&gt;</code> triple terms,
+<code>&lt;&lt; … &gt;&gt;</code> reifiers and <code>{| … |}</code> annotations; <code>"rdf-star"</code> reads what every
+earlier release read by default. N-Triples, N-Quads and RDF/XML ignore it. <code>rete_card(g)$signals$quoted_triples</code>
 says whether a file holds quoted triples and which surfaces <code>rete export</code> can
 write them in, measured from the header on read, so every existing file
 answers it. (The R client has no RDF text export; use <code>rete export</code>.)</p>
+<h3 id="stored-files">Stored files</h3>
+<p><code>rete_build(text, blobs = TRUE)</code> is <code>rete build --blobs</code>: every
+<code>xsd:base64Binary</code> literal of at least 16 KiB (decoded) goes into the file's
+blob section, raw and once per content, instead of the dictionary. A number
+sets the minimum in bytes: <code>blobs = 1024</code>. Queries return the same literals;
+<code>fn:blobSize</code>, <code>fn:blobType</code> and <code>fn:blobRef</code> describe the stored file (see
+<a href="stored-files.html">Stored files</a>). It is off by default, and the build record
+keeps the minimum.</p>
 <p>In-memory assembly suits tests and small graphs; for large datasets use the
 <a href="cli.html"><code>rete build</code> CLI</a>, which streams and compresses.</p>
+<h3 id="sealed-values">Sealed values</h3>
+<p><code>rete_build(text, seal_key = key)</code> is <code>rete build --seal-key</code>: <code>key</code> is 64 hex characters (or a raw vector
+of 32 bytes). Every canonical <code>xsd:base64Binary</code> object is encrypted into the blob section.
+<code>rete_open(src, keys = key)</code> reads it back; the keys belong to the graph that call returns, so two
+graphs with different keys work in one session. A key that fits no slot is an error at open, a
+sealed item that does not open makes the query that reads it fail, naming the item, and a value that
+cannot be sealed stops the build. Without the key, values come back as <code>rete:sealed</code> terms. See
+<a href="sealed.html">Sealed values</a>.</p>
+<pre><code class="language-r">img &lt;- rete_build(nt, seal_key = key)
+g &lt;- rete_open(img, keys = key)            # keys = readLines("seal.key") works too
+</code></pre>
+<h3 id="encrypted-files">Encrypted files</h3>
+<p><code>rete_open(src, identity = , passphrase = )</code> opens an <strong>age-encrypted</strong> <code>.rete.age</code> (<a href="encrypted-files.html">Encrypted
+files</a>), from a path, a URL or a raw vector. <code>identity</code> is an
+<code>AGE-SECRET-KEY-1...</code> string or a character vector of them; the text of an identity file works, as
+<code>paste(readLines("age.txt"), collapse = "\n")</code>. <code>passphrase</code> is for a file encrypted to one. They
+belong to the graph the call returns. A path or URL is read by range: only the 64 KiB chunks a query
+touches are fetched and decrypted. Without a key <code>rete_open()</code> fails and says why (no identity, a
+failed MAC, a damaged chunk, a truncation, an armored file). A sealed file inside an age file needs
+<code>identity</code> and <code>keys</code>.</p>
+<pre><code class="language-r">g &lt;- rete_open("https://host/data.rete.age", identity = "AGE-SECRET-KEY-1...")
+</code></pre>
+<h2 id="federation">Federation</h2>
+<p><code>rete_federate()</code> runs one query over several <code>.rete</code> files and merges the
+results. Sources are open graphs or anything <code>rete_open()</code> takes:</p>
+<pre><code class="language-r">fed &lt;- rete_federate(list(rete_open("a.rete"), "https://example.org/b.rete"), query)
+fed$result    # the merged answer, as rete_query() returns it
+fed$sources   # per source: name, pruned, contributed, routing_error
+</code></pre>
+<p>It is the same union federation as <code>rete federate</code>: no joins across sources;
+a <code>SELECT</code> is a bag (see <a href="federation.html#duplicate-rows">Duplicate rows</a>);
+<code>ORDER BY</code>, <code>LIMIT</code> and <code>OFFSET</code> apply to the merged rows; <code>COUNT</code> and <code>SUM</code>
+merge only with <code>disjoint = TRUE</code>; what cannot merge (<code>AVG</code>, <code>GROUP_CONCAT</code>,
+<code>HAVING</code>) is an error that says why. A source whose predicates cannot match
+the query is skipped (<code>route = FALSE</code> turns that off).
+<code>limits = list(max_result_rows = 1000)</code> bounds the whole federation (<code>max_rows_held</code>,
+<code>max_fetch_bytes</code>, <code>timeout</code> and <code>max_result_rows</code>; see
+<a href="federation.html#limits">Federated queries</a>). Every source is open for the whole
+call, so for many or large sources use <code>rete federate</code> or federate a few at a
+time. See <a href="federation.html">Federated queries</a>.</p>
 <h2 id="the-same-file-everywhere">The same file everywhere</h2>
 <p>A <code>.rete</code> built anywhere is readable everywhere: this client, the
 <a href="python.html">Python client</a>, the <a href="javascript.html">JavaScript client</a>, the

@@ -552,7 +552,7 @@ footer { width:min(1320px,100%); margin:0 auto; padding:1rem 2.2rem 3rem; color:
   <nav class="sidebar" aria-label="Documentation">
     <a class="brand" href="index.html">rete</a>
     <p class="tagline">Cloud-native, range-queryable RDF graph files</p>
-    <p class="meta"><span class="ver">v0.7.11</span> <a href="https://github.com/caviri/rete">caviri/rete</a></p>
+    <p class="meta"><span class="ver">v0.9.1</span> <a href="https://github.com/caviri/rete">caviri/rete</a></p>
     <ul>
         <li><details class="nav-section" open><summary class="nav-h">Start here</summary><ul>
         <li><a href="index.html">Overview</a></li>
@@ -570,6 +570,7 @@ footer { width:min(1320px,100%); margin:0 auto; padding:1rem 2.2rem 3rem; color:
         </ul></details></li>
         <li class="nav-group"><details data-nav-page="query-and-analyze.md"><summary>Query and analyze</summary><ul class="nav-sub"><li><a href="query-and-analyze.html">Overview</a></li>
         <li><a href="graph-algorithms.html">Graph algorithms</a></li>
+        <li><a href="edges.html">The graph as integers</a></li>
         <li><a href="star-joins.html">Star joins</a></li>
         <li><a href="federation.html">Federation</a></li>
         <li><a href="reasoning.html">Reasoning</a></li>
@@ -593,6 +594,7 @@ footer { width:min(1320px,100%); margin:0 auto; padding:1rem 2.2rem 3rem; color:
         <li><details class="nav-section" open><summary class="nav-h">Reference</summary><ul>
         <li><a href="cli.html">CLI</a></li>
         <li><a href="sparql.html">SPARQL support</a></li>
+        <li><a href="gql.html">GQL</a></li>
         <li class="nav-group"><details data-nav-page="reference.md"><summary>API and technical reference</summary><ul class="nav-sub"><li><a href="reference.html">Overview</a></li>
         <li><a href="SPEC.html">File format</a></li>
         <li><a href="rust-api.html">Rust API</a></li>
@@ -631,6 +633,7 @@ documentation.</p>
 <tr><td><strong>Claude Code plugin</strong></td><td>this repo, installable as a plugin + marketplace</td><td>Claude Code users: MCP + skills in two commands</td></tr>
 <tr><td><strong>Skills</strong></td><td>four repo-aware playbooks under <code>skills/</code></td><td>Claude Code; also readable as human docs</td></tr>
 <tr><td><strong>semantic-site plugin</strong></td><td><code>plugins/semantic-site</code>, in the same marketplace</td><td>Building static sites whose every page carries JSON-LD, a static API and WebMCP tools</td></tr>
+<tr><td><strong>document2claims plugin</strong></td><td><code>plugins/document2claims</code>, in the same marketplace</td><td>Claim graphs of scientific papers: one with Claude, thousands with an API model or the Codex CLI</td></tr>
 </tbody></table>
 <h2 id="the-mcp-server">The MCP server</h2>
 <p>One streamable-HTTP endpoint, stateless, <strong>no authentication, no API key</strong>
@@ -644,7 +647,7 @@ if you want one.</p>
 <p>The tools, grouped by what an agent does with them:</p>
 <table><thead><tr><th>Group</th><th>Tools</th></tr></thead><tbody>
 <tr><td>Discover</td><td><code>list_datasets</code> · <code>dataset_card</code> · <code>dataset_schema</code> · <code>example_queries</code></td></tr>
-<tr><td>Query</td><td><code>sparql_query</code> (SELECT/ASK/CONSTRUCT/DESCRIBE, <code>reason=true</code> for OWL 2 QL, any catalog key <strong>or any <code>.rete</code> URL</strong>; a big answer comes back as its first rows and a handle) · <code>result_rows</code> (page through it) · <code>find_entities</code> · <code>describe_entity</code></td></tr>
+<tr><td>Query</td><td><code>gql_query</code> (a <a href="gql.html">GQL</a> <code>MATCH … RETURN …</code>, translated to SPARQL and answered like <code>sparql_query</code>, with the SPARQL it became) · <code>sparql_query</code> (SELECT/ASK/CONSTRUCT/DESCRIBE, <code>reason=true</code> for OWL 2 QL, any catalog key <strong>or any <code>.rete</code> URL</strong>; a big answer comes back as its first rows and a handle) · <code>result_rows</code> (page through it) · <code>find_entities</code> · <code>describe_entity</code></td></tr>
 <tr><td>Validate</td><td><code>validate_query</code> (deterministic SPARQL lint: parse, prefixes, features, vocabulary probes vs a dataset, ontology/subclass checks) · <code>validate_shacl</code> (lazy over shape targets) · <code>shacl_shapes</code> (curated shapes)</td></tr>
 <tr><td>Look</td><td><code>media_preview</code> (one small JPEG of an IIIF manifest page, an IIIF image or a plain image URL a graph points to; public hosts only)</td></tr>
 <tr><td>Show</td><td><code>graph_view</code> (query results, a neighbourhood or the schema as an interactive graph, table, cards or map in the conversation, for clients that render MCP Apps) · <code>graph_view_update</code> · <code>graph_view_state</code></td></tr>
@@ -774,6 +777,10 @@ columns (<code># column ?v: Label — note</code>), as in
 <code>graph_view_update</code> and reads what the user selected with <code>graph_view_state</code>.
 The view fetches its data with tools only it can call, so the triples never
 pass through the model. Details in <code>clients/mcpb/README.md</code>.</p>
+<p><strong>Keys.</strong> Three optional settings, a seal key file, an age identity file and a
+passphrase, open <a href="sealed.html">sealed values</a> and <a href="encrypted-files.html">encrypted files</a>
+for every graph the extension opens. They go to the server as environment
+variables, and appear in no tool answer or log.</p>
 <p><strong>Files shared in the chat.</strong> Claude Desktop does not pass chat attachments
 to an extension: the path Claude sees for an upload is in its own sandbox.
 Given that path, the extension uses a file of that name in a granted folder;
@@ -862,6 +869,25 @@ search, read and filter what the user sees. Its three skills: <code>semantic-sit
 (add WebMCP tools to any page) and <code>site-check</code> (verify a site before
 publishing, including a run of every read-only tool). Details in
 <a href="https://github.com/caviri/rete/tree/main/plugins/semantic-site"><code>plugins/semantic-site</code></a>.</p>
+<h3 id="document2claims">document2claims</h3>
+<p>A third plugin, also independent of rete:</p>
+<pre><code>/plugin install document2claims@rete
+</code></pre>
+<p>It turns a scientific paper into a graph of its claims. Every paragraph, numbered
+equation, list, table, figure caption and theorem gets claims with typed entities.
+Every reported number becomes a result row (method, dataset, metric, value, unit,
+baseline), and hedges and attributions keep their modality. A strict validator
+rejects a number the paragraph does not print. The output is N-Triples, or a <code>.rete</code>
+file. Papers come in from arXiv HTML or from Markdown, which Claude can write from a
+PDF. Its two skills:</p>
+<ul>
+<li><code>document2claims</code>: Claude extracts one paper, validates it and exports it.</li>
+<li><code>claims-at-scale</code>: many papers with any OpenAI-compatible model or the Codex CLI,
+in a read-only sandbox and never with <code>--yolo</code>. It covers throughput benchmarks and
+scoring against hand-checked gold papers, with the findings of a 14,201-paper run.</li>
+</ul>
+<p>Details in
+<a href="https://github.com/caviri/rete/tree/main/plugins/document2claims"><code>plugins/document2claims</code></a>.</p>
 <h2 id="the-skills">The skills</h2>
 <p>Four repo-aware playbooks (in <a href="https://github.com/caviri/rete/tree/main/skills"><code>skills/</code></a>,
 loaded automatically by the plugin):</p>

@@ -199,13 +199,20 @@ extern "C" {
     /// them to `dest`, returning the number of bytes written (`len` on success;
     /// anything else is treated as a failed read).
     fn rete_host_read_range(offset: u64, len: u32, dest: *mut u8) -> u32;
+
+    /// [`rete_host_read_range`] for one of several sources, picked by `source`
+    /// (its position in the list the host handed to [`rete_federate`]). Only
+    /// a federation reads through it.
+    fn rete_host_read_range_source(source: u32, offset: u64, len: u32, dest: *mut u8) -> u32;
 }
 
 /// A [`RangeReader`] whose reads are delegated to the host via
-/// [`rete_host_read_range`]. Holds only the total resource length (learned by
-/// the host before the engine opens).
+/// [`rete_host_read_range`] (or, for a federation source,
+/// [`rete_host_read_range_source`]). Holds only the total resource length
+/// (learned by the host before the engine opens).
 struct HostRangeReader {
     total: u64,
+    source: Option<u32>,
 }
 
 impl RangeReader for HostRangeReader {
@@ -221,7 +228,14 @@ impl RangeReader for HostRangeReader {
             ));
         }
         let mut buf = vec![0u8; len as usize];
-        let got = unsafe { rete_host_read_range(offset, len as u32, buf.as_mut_ptr()) };
+        let got = unsafe {
+            match self.source {
+                Some(source) => {
+                    rete_host_read_range_source(source, offset, len as u32, buf.as_mut_ptr())
+                }
+                None => rete_host_read_range(offset, len as u32, buf.as_mut_ptr()),
+            }
+        };
         if got as u64 != len {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -246,20 +260,162 @@ fn auto_block(len: u64) -> u64 {
     mult * DEFAULT_BLOCK
 }
 
+/// What a graph needs to be read: seal keys, age identities, a passphrase. It
+/// is the state of THIS module instance (one `Rete` on the Java side owns one
+/// instance), so it belongs to the graph that instance opens. A federation
+/// gives each source its own, in the request.
+#[derive(Default, Clone)]
+struct Crypto {
+    keys: Vec<String>,
+    identities: Vec<String>,
+    passphrase: String,
+}
+
+impl Crypto {
+    /// `[n:u32]([len:u32][key])* [n:u32]([len:u32][identity])* [len:u32][passphrase]`
+    fn parse(frame: &mut Frame) -> Result<Crypto, String> {
+        let list = |frame: &mut Frame| -> Result<Vec<String>, String> {
+            let n = frame.u32()?;
+            let mut out = Vec::new();
+            for _ in 0..n {
+                let len = frame.u32()? as usize;
+                out.push(
+                    std::str::from_utf8(frame.take(len)?)
+                        .map_err(|e| format!("a key is not utf-8: {e}"))?
+                        .to_string(),
+                );
+            }
+            Ok(out)
+        };
+        let keys = list(frame)?;
+        let identities = list(frame)?;
+        let len = frame.u32()? as usize;
+        let passphrase = std::str::from_utf8(frame.take(len)?)
+            .map_err(|e| format!("the passphrase is not utf-8: {e}"))?
+            .to_string();
+        let crypto = Crypto {
+            keys,
+            identities,
+            passphrase,
+        };
+        crypto.seal_keys()?;
+        crypto.age_identities()?;
+        Ok(crypto)
+    }
+
+    fn seal_keys(&self) -> Result<Vec<rete_core::seal::SealKey>, String> {
+        self.keys
+            .iter()
+            .map(|k| {
+                rete_core::seal::SealKey::from_file_bytes(k.as_bytes())
+                    .map_err(|_| "a seal key is 64 hex characters".to_string())
+            })
+            .collect()
+    }
+
+    fn age_identities(&self) -> Result<Option<rete_core::age::Identities>, String> {
+        let mut ids = rete_core::age::Identities::new();
+        for text in &self.identities {
+            ids.add_identity_file(text).map_err(|e| e.to_string())?;
+        }
+        if !self.passphrase.is_empty() {
+            ids.add_passphrase(self.passphrase.clone());
+        }
+        Ok((!ids.is_empty()).then_some(ids))
+    }
+
+    /// Give an opened graph its seal keys, matched by key id to the file.
+    fn attach(&self, rete: &Rete) -> Result<(), String> {
+        let keys = self.seal_keys()?;
+        if keys.is_empty() {
+            return Ok(());
+        }
+        rete.set_seal_keys(&keys).map_err(|e| e.to_string())
+    }
+}
+
+thread_local! {
+    /// The crypto of this instance; see [`rete_set_crypto`].
+    static CRYPTO: std::cell::RefCell<Crypto> = std::cell::RefCell::new(Crypto::default());
+}
+
+/// Set what this instance reads its graph with: seal keys, age identities and a
+/// passphrase, in the framing of [`Crypto::parse`]. Called once by the host
+/// before it opens anything; an invalid key or identity is an error here, not
+/// at the first query.
+///
+/// # Safety
+/// `ptr`/`len` must describe readable module memory.
+#[no_mangle]
+pub unsafe extern "C" fn rete_set_crypto(ptr: *const u8, len: u32) -> *mut u8 {
+    let mut frame = Frame(borrow(ptr, len));
+    match Crypto::parse(&mut frame) {
+        Ok(c) => {
+            CRYPTO.with(|s| *s.borrow_mut() = c);
+            pack(STATUS_OK, &[])
+        }
+        Err(e) => pack(STATUS_ERR, e.as_bytes()),
+    }
+}
+
+/// Open a whole in-memory image with this instance's crypto (an age image is
+/// decrypted into memory first).
+fn open_image(bytes: &[u8]) -> Result<Rete, String> {
+    let crypto = CRYPTO.with(|c| c.borrow().clone());
+    let ids = crypto.age_identities()?;
+    let rete =
+        rete_core::age::with_identities(ids, || Rete::open(bytes)).map_err(|e| e.to_string())?;
+    crypto.attach(&rete)?;
+    Ok(rete)
+}
+
 /// Open a `.rete` of total size `file_len` lazily over the host range backend:
 /// a block-caching reader that faults in only the ranges a query touches. The
 /// backend may be HTTP or a local file — this code cannot tell.
 fn open_ranged(file_len: u64) -> Result<Rete, String> {
-    let cached = std::sync::Arc::new(BlockCacheReader::new(
-        HostRangeReader { total: file_len },
-        auto_block(file_len),
-    ));
-    Rete::open_ranged_lazy(cached).map_err(|e| e.to_string())
+    let crypto = CRYPTO.with(|c| c.borrow().clone());
+    open_ranged_source(None, file_len, &crypto)
+}
+
+/// [`open_ranged`] over the host's source number `source`, or over its single
+/// backing resource for `None`. An age-encrypted file is decrypted BELOW the
+/// block cache (a block is then a span of plaintext chunks); the host's reads
+/// are of the ciphertext.
+fn open_ranged_source(source: Option<u32>, file_len: u64, crypto: &Crypto) -> Result<Rete, String> {
+    use rete_core::age;
+    let host = HostRangeReader {
+        total: file_len,
+        source,
+    };
+    let head = host
+        .read_at(0, file_len.min(age::MAGIC.len() as u64))
+        .map_err(|e| e.to_string())?;
+    let kind = age::detect(&head);
+    if kind == age::Detect::Armored {
+        return Err(age::AgeError::Armored.to_string());
+    }
+    let rete = if kind == age::Detect::Age {
+        let ids = crypto.age_identities()?.unwrap_or_default();
+        let plain =
+            age::AgeReader::open(std::sync::Arc::new(host), &ids).map_err(|e| e.to_string())?;
+        let plain_len = plain.len();
+        let cached = std::sync::Arc::new(BlockCacheReader::new(plain, auto_block(plain_len)));
+        Rete::open_ranged_lazy(cached).map_err(|e| e.to_string())?
+    } else {
+        let cached = std::sync::Arc::new(BlockCacheReader::new(host, auto_block(file_len)));
+        Rete::open_ranged_lazy(cached).map_err(|e| e.to_string())?
+    };
+    crypto.attach(&rete)?;
+    Ok(rete)
 }
 
 /// Turn a partial lazy fetch into an error: a ranged op must never return a
-/// result computed over silently incomplete data.
+/// result computed over silently incomplete data. A sealed item that did not
+/// open is an error that names it.
 fn guard_complete(rete: &Rete) -> Result<(), String> {
+    if let Some(e) = rete.dictionary().blobs().and_then(|b| b.take_error()) {
+        return Err(e.to_string());
+    }
     if rete.index_incomplete() {
         Err("a range fetch failed mid-query; refusing to return incomplete results".to_string())
     } else {
@@ -293,14 +449,16 @@ pub unsafe extern "C" fn rete_build(
         borrow(text_ptr, text_len),
         format,
         rete_core::ingest::QuotedTripleSurface::default(),
+        0,
+        None,
     )
 }
 
 /// [`rete_build`], reading Turtle/TriG `<< … >>` in the named surface: the
-/// `rete build --quoted-triple-syntax` values `"rdf-star"` (the default, as
-/// [`rete_build`]) or `"rdf12"` (the RDF 1.2 reader: `<<( s p o )>>` triple
-/// terms, `<< s p o >>` reifiers, `{| … |}` annotations). An empty syntax is
-/// the default; anything else is an error. `format` also takes `"trig"`.
+/// `rete build --quoted-triple-syntax` values `"rdf12"` (the default, as
+/// [`rete_build`]: `<<( s p o )>>` triple terms, `<< s p o >>` reifiers,
+/// `{| … |}` annotations) or `"rdf-star"` (`<< s p o >>` is a quoted triple).
+/// An empty syntax is the default; anything else is an error. `format` also takes `"trig"`.
 ///
 /// # Safety
 /// The six pointer/length pairs must describe readable module memory.
@@ -313,6 +471,66 @@ pub unsafe extern "C" fn rete_build_syntax(
     syntax_ptr: *const u8,
     syntax_len: u32,
 ) -> *mut u8 {
+    rete_build_blobs(
+        text_ptr, text_len, fmt_ptr, fmt_len, syntax_ptr, syntax_len, 0,
+    )
+}
+
+/// [`rete_build_syntax`] with the blob section: `blobs_min` is
+/// `rete build --blobs=MIN` in decoded bytes, and 0 writes no section.
+///
+/// # Safety
+/// The six pointer/length pairs must describe readable module memory.
+#[no_mangle]
+pub unsafe extern "C" fn rete_build_blobs(
+    text_ptr: *const u8,
+    text_len: u32,
+    fmt_ptr: *const u8,
+    fmt_len: u32,
+    syntax_ptr: *const u8,
+    syntax_len: u32,
+    blobs_min: u32,
+) -> *mut u8 {
+    rete_build_sealed(
+        text_ptr,
+        text_len,
+        fmt_ptr,
+        fmt_len,
+        syntax_ptr,
+        syntax_len,
+        blobs_min,
+        std::ptr::null(),
+        0,
+    )
+}
+
+/// [`rete_build_blobs`] that seals every `xsd:base64Binary` object under a seal
+/// key (`rete build --seal-key`): 64 hex characters at `key_ptr`, or a zero
+/// length for no sealing. A value that cannot be sealed is an error that counts
+/// them and names the first subject.
+///
+/// # Safety
+/// The seven pointer/length pairs must describe readable module memory.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rete_build_sealed(
+    text_ptr: *const u8,
+    text_len: u32,
+    fmt_ptr: *const u8,
+    fmt_len: u32,
+    syntax_ptr: *const u8,
+    syntax_len: u32,
+    blobs_min: u32,
+    key_ptr: *const u8,
+    key_len: u32,
+) -> *mut u8 {
+    let seal = match borrow(key_ptr, key_len) {
+        [] => None,
+        k => match rete_core::seal::SealKey::from_file_bytes(k) {
+            Ok(k) => Some(rete_core::seal::SealPlan::single(k)),
+            Err(_) => return pack(STATUS_ERR, b"a seal key is 64 hex characters"),
+        },
+    };
     let (format, syntax) = match (
         std::str::from_utf8(borrow(fmt_ptr, fmt_len)),
         std::str::from_utf8(borrow(syntax_ptr, syntax_len)),
@@ -336,13 +554,21 @@ pub unsafe extern "C" fn rete_build_syntax(
             }
         }
     };
-    build_surface(borrow(text_ptr, text_len), format, surface)
+    build_surface(
+        borrow(text_ptr, text_len),
+        format,
+        surface,
+        blobs_min,
+        seal.as_ref(),
+    )
 }
 
 fn build_surface(
     data: &[u8],
     format: &str,
     surface: rete_core::ingest::QuotedTripleSurface,
+    blobs_min: u32,
+    seal: Option<&rete_core::seal::SealPlan>,
 ) -> *mut u8 {
     let parsed = if format == "jelly" {
         rete_core::ingest::parse_jelly_bytes(data)
@@ -370,7 +596,17 @@ fn build_surface(
         );
     }
     let read = quads.len() as u64;
-    let (bytes, stats) = rete_core::ingest::assemble_dataset_quad(quads, &[]);
+    let blobs = (blobs_min > 0).then_some(blobs_min as usize);
+    let opts = rete_core::ingest::AssembleOptions {
+        blobs,
+        seal,
+        ..rete_core::ingest::AssembleOptions::bindings()
+    };
+    let (bytes, stats) =
+        match rete_core::ingest::assemble_dataset_checked(quads, &opts, |_, _| Vec::new()) {
+            Ok(r) => r,
+            Err(e) => return pack(STATUS_ERR, e.to_string().as_bytes()),
+        };
     // The in-RAM image as `0x06`, with the build record (`front_end: "java"`),
     // through the one step every front end shares.
     use rete_core::build_record as br;
@@ -383,13 +619,17 @@ fn build_surface(
                 command: "build".into(),
                 format: Some(format.to_string()),
                 pyramid_algo: Some("louvain".into()),
+                blobs: blobs.map(|n| n as u64),
+                seal: seal.map(|p| p.slots()).unwrap_or_default(),
                 ..Default::default()
             },
-            inputs: vec![br::Input::from_bytes(
-                if format == "jelly" { "bytes" } else { "string" },
-                format,
-                data,
-            )],
+            inputs: vec![{
+                let name = if format == "jelly" { "bytes" } else { "string" };
+                match seal.and_then(|p| p.first_key()) {
+                    Some(k) => br::Input::from_bytes_sealed(name, format, data, k),
+                    None => br::Input::from_bytes(name, format, data),
+                }
+            }],
             statements_read: Some(read),
         },
         Some(&stats),
@@ -408,7 +648,7 @@ fn build_surface(
 #[no_mangle]
 pub unsafe extern "C" fn rete_info(bytes_ptr: *const u8, bytes_len: u32) -> *mut u8 {
     let bytes = borrow(bytes_ptr, bytes_len);
-    match Rete::open(bytes) {
+    match open_image(bytes) {
         Ok(rete) => {
             let h = rete.header();
             let json = format!(
@@ -466,11 +706,15 @@ pub unsafe extern "C" fn rete_scan(
         (Ok(s), Ok(p), Ok(o)) => (s, p, o),
         _ => return pack(STATUS_ERR, b"pattern term is not utf-8"),
     };
-    let rete = match Rete::open(bytes) {
+    let rete = match open_image(bytes) {
         Ok(r) => r,
         Err(e) => return pack(STATUS_ERR, e.to_string().as_bytes()),
     };
-    pack(STATUS_OK, &frame_triples(&rete.query(s, p, o)))
+    let triples = rete.query(s, p, o);
+    if let Err(e) = guard_complete(&rete) {
+        return pack(STATUS_ERR, e.as_bytes());
+    }
+    pack(STATUS_OK, &frame_triples(&triples))
 }
 
 /// The named-graph IRIs of a dataset (the default graph is unnamed and not
@@ -481,7 +725,7 @@ pub unsafe extern "C" fn rete_scan(
 /// `bytes_ptr`/`bytes_len` must describe a readable `.rete` image.
 #[no_mangle]
 pub unsafe extern "C" fn rete_graphs(bytes_ptr: *const u8, bytes_len: u32) -> *mut u8 {
-    let rete = match Rete::open(borrow(bytes_ptr, bytes_len)) {
+    let rete = match open_image(borrow(bytes_ptr, bytes_len)) {
         Ok(r) => r,
         Err(e) => return pack(STATUS_ERR, e.to_string().as_bytes()),
     };
@@ -544,11 +788,15 @@ pub unsafe extern "C" fn rete_scan_in_graph(
         (Ok(s), Ok(p), Ok(o), Ok(g)) => (s, p, o, g),
         _ => return pack(STATUS_ERR, b"pattern term is not utf-8"),
     };
-    let rete = match Rete::open(borrow(bytes_ptr, bytes_len)) {
+    let rete = match open_image(borrow(bytes_ptr, bytes_len)) {
         Ok(r) => r,
         Err(e) => return pack(STATUS_ERR, e.to_string().as_bytes()),
     };
-    pack(STATUS_OK, &frame_triples(&rete.query_in_graph(g, s, p, o)))
+    let triples = rete.query_in_graph(g, s, p, o);
+    if let Err(e) = guard_complete(&rete) {
+        return pack(STATUS_ERR, e.as_bytes());
+    }
+    pack(STATUS_OK, &frame_triples(&triples))
 }
 
 /// Match a triple pattern across the default graph **and every named graph**,
@@ -586,11 +834,14 @@ pub unsafe extern "C" fn rete_scan_quads(
         (Ok(s), Ok(p), Ok(o)) => (s, p, o),
         _ => return pack(STATUS_ERR, b"pattern term is not utf-8"),
     };
-    let rete = match Rete::open(borrow(bytes_ptr, bytes_len)) {
+    let rete = match open_image(borrow(bytes_ptr, bytes_len)) {
         Ok(r) => r,
         Err(e) => return pack(STATUS_ERR, e.to_string().as_bytes()),
     };
     let quads = rete.query_quads(s, p, o);
+    if let Err(e) = guard_complete(&rete) {
+        return pack(STATUS_ERR, e.as_bytes());
+    }
     let mut out = Vec::new();
     out.extend_from_slice(&(quads.len() as u32).to_le_bytes());
     for ((rs, rp, ro), graph) in &quads {
@@ -641,14 +892,189 @@ pub unsafe extern "C" fn rete_query_opts(
         Ok(q) => q,
         Err(e) => return pack(STATUS_ERR, format!("query is not utf-8: {e}").as_bytes()),
     };
-    let rete = match Rete::open(bytes) {
+    let rete = match open_image(bytes) {
         Ok(r) => r,
         Err(e) => return pack(STATUS_ERR, e.to_string().as_bytes()),
     };
     match eval_query_with(&rete, query, query_opts(flags)) {
-        Ok(out) => pack(STATUS_OK, results_envelope_json(&out, "").as_bytes()),
+        Ok(out) => match guard_complete(&rete) {
+            Ok(()) => pack(STATUS_OK, results_envelope_json(&out, "").as_bytes()),
+            Err(e) => pack(STATUS_ERR, e.as_bytes()),
+        },
         Err(e) => pack(STATUS_ERR, e.to_string().as_bytes()),
     }
+}
+
+/// Translate a GQL read query (`MATCH … RETURN …`) to SPARQL, resolving its
+/// bare names against a `.rete` image (`rete_core::gql_to_sparql`). The
+/// success payload is the SPARQL text; run it with [`rete_query`].
+///
+/// # Safety
+/// As [`rete_query`].
+#[no_mangle]
+pub unsafe extern "C" fn rete_gql_to_sparql(
+    bytes_ptr: *const u8,
+    bytes_len: u32,
+    query_ptr: *const u8,
+    query_len: u32,
+) -> *mut u8 {
+    let bytes = borrow(bytes_ptr, bytes_len);
+    let query = match std::str::from_utf8(borrow(query_ptr, query_len)) {
+        Ok(q) => q,
+        Err(e) => return pack(STATUS_ERR, format!("query is not utf-8: {e}").as_bytes()),
+    };
+    let rete = match open_image(bytes) {
+        Ok(r) => r,
+        Err(e) => return pack(STATUS_ERR, e.to_string().as_bytes()),
+    };
+    match rete_core::gql_to_sparql(&rete, query) {
+        Ok(s) => pack(STATUS_OK, s.as_bytes()),
+        Err(e) => pack(STATUS_ERR, e.to_string().as_bytes()),
+    }
+}
+
+// --- federation ---------------------------------------------------------------
+
+/// `flags` bits of [`rete_federate`].
+const FED_UNION_DEFAULT: u32 = 1;
+const FED_ROUTE: u32 = 2;
+const FED_DISJOINT: u32 = 4;
+
+/// "No limit" for the `u64` budgets of [`rete_federate`].
+const NO_LIMIT: u64 = u64::MAX;
+
+/// A little-endian cursor over the request frame of [`rete_federate`].
+struct Frame<'a>(&'a [u8]);
+
+impl<'a> Frame<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.0.len() < n {
+            return Err("federation request is truncated".to_string());
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        let b = self.take(8)?;
+        let mut a = [0u8; 8];
+        a.copy_from_slice(b);
+        Ok(u64::from_le_bytes(a))
+    }
+}
+
+fn limit(v: u64) -> Option<u64> {
+    (v != NO_LIMIT).then_some(v)
+}
+
+/// Run one SPARQL query over several `.rete` sources and merge the answers
+/// (`rete_core::federate`: union, routing by predicate, ORDER BY / LIMIT /
+/// COUNT / SUM / MIN / MAX over the merged rows, the rest refused).
+///
+/// The sources are read through the host's [`rete_host_read_range_source`],
+/// numbered as they appear in the request. The request is `[count:u32]`
+/// followed, per source, by `[file_len:u64][name_len:u32][name]` and that source's crypto (see [`Crypto::parse`]). `flags` is
+/// [`FED_UNION_DEFAULT`] | [`FED_ROUTE`] | [`FED_DISJOINT`]; each budget is
+/// `u64::MAX` for none. The success payload is
+/// `[env_len:u32][envelope json]`, the same envelope as [`rete_query`], then
+/// `[count:u32]` and per source `[pruned:u8][contributed:u32][name_len:u32][name]
+/// [err_len:u32][err]` (`err_len` is `u32::MAX` when routing had no error).
+///
+/// # Safety
+/// Both pointer/length pairs must describe readable module memory.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rete_federate(
+    req_ptr: *const u8,
+    req_len: u32,
+    query_ptr: *const u8,
+    query_len: u32,
+    flags: u32,
+    max_rows_held: u64,
+    max_fetch_bytes: u64,
+    max_result_rows: u64,
+) -> *mut u8 {
+    match federate_frame(
+        borrow(req_ptr, req_len),
+        borrow(query_ptr, query_len),
+        flags,
+        rete_core::QueryLimits {
+            max_rows_held: limit(max_rows_held),
+            max_fetch_bytes: limit(max_fetch_bytes),
+            timeout: None,
+            max_result_rows: limit(max_result_rows),
+        },
+    ) {
+        Ok(payload) => pack(STATUS_OK, &payload),
+        Err(e) => pack(STATUS_ERR, e.as_bytes()),
+    }
+}
+
+fn federate_frame(
+    req: &[u8],
+    query: &[u8],
+    flags: u32,
+    limits: rete_core::QueryLimits,
+) -> Result<Vec<u8>, String> {
+    let query = std::str::from_utf8(query).map_err(|e| format!("query is not utf-8: {e}"))?;
+    let mut frame = Frame(req);
+    let count = frame.u32()?;
+    let mut names = Vec::new();
+    let mut retes = Vec::new();
+    for i in 0..count {
+        let len = frame.u64()?;
+        let name_len = frame.u32()? as usize;
+        let name = std::str::from_utf8(frame.take(name_len)?)
+            .map_err(|e| format!("source name is not utf-8: {e}"))?
+            .to_string();
+        let crypto = Crypto::parse(&mut frame).map_err(|e| format!("{name}: {e}"))?;
+        let rete = open_ranged_source(Some(i), len, &crypto).map_err(|e| format!("{name}: {e}"))?;
+        names.push(name);
+        retes.push(rete);
+    }
+    let sources: Vec<rete_core::ReteSource> = names
+        .iter()
+        .zip(&retes)
+        .map(|(n, r)| rete_core::ReteSource::new(n, r))
+        .collect();
+    let opts = rete_core::FederateOptions {
+        route: flags & FED_ROUTE != 0,
+        disjoint: flags & FED_DISJOINT != 0,
+        query: QueryOpts {
+            union_default_graph: flags & FED_UNION_DEFAULT != 0,
+            limits,
+            ..QueryOpts::default()
+        },
+    };
+    let got = rete_core::federate(&sources, query, opts, |_| {}).map_err(|e| e.to_string())?;
+    for (name, rete) in names.iter().zip(&retes) {
+        guard_complete(rete).map_err(|e| format!("{name}: {e}"))?;
+    }
+    let envelope = results_envelope_json(&got.output, "");
+    let mut out = Vec::new();
+    out.extend_from_slice(&(envelope.len() as u32).to_le_bytes());
+    out.extend_from_slice(envelope.as_bytes());
+    out.extend_from_slice(&(got.sources.len() as u32).to_le_bytes());
+    for s in &got.sources {
+        out.push(u8::from(s.pruned));
+        out.extend_from_slice(&(s.contributed as u32).to_le_bytes());
+        out.extend_from_slice(&(s.name.len() as u32).to_le_bytes());
+        out.extend_from_slice(s.name.as_bytes());
+        match &s.routing_error {
+            Some(e) => {
+                out.extend_from_slice(&(e.len() as u32).to_le_bytes());
+                out.extend_from_slice(e.as_bytes());
+            }
+            None => out.extend_from_slice(&u32::MAX.to_le_bytes()),
+        }
+    }
+    Ok(out)
 }
 
 // --- resident ranged handles -------------------------------------------------
@@ -753,9 +1179,35 @@ pub unsafe extern "C" fn rete_handle_query_opts(
         Ok(q) => q,
         Err(e) => return pack(STATUS_ERR, format!("query is not utf-8: {e}").as_bytes()),
     };
-    with_handle(id, |rete| match eval_query_with(rete, query, query_opts(flags)) {
-        Ok(out) => match guard_complete(rete) {
-            Ok(()) => pack(STATUS_OK, results_envelope_json(&out, "").as_bytes()),
+    with_handle(id, |rete| {
+        match eval_query_with(rete, query, query_opts(flags)) {
+            Ok(out) => match guard_complete(rete) {
+                Ok(()) => pack(STATUS_OK, results_envelope_json(&out, "").as_bytes()),
+                Err(e) => pack(STATUS_ERR, e.as_bytes()),
+            },
+            Err(e) => pack(STATUS_ERR, e.to_string().as_bytes()),
+        }
+    })
+}
+
+/// [`rete_gql_to_sparql`] over a ranged handle; refuses a translation made
+/// from an incomplete read of the file's names.
+///
+/// # Safety
+/// As [`rete_handle_query`].
+#[no_mangle]
+pub unsafe extern "C" fn rete_handle_gql_to_sparql(
+    id: u32,
+    q_ptr: *const u8,
+    q_len: u32,
+) -> *mut u8 {
+    let query = match std::str::from_utf8(borrow(q_ptr, q_len)) {
+        Ok(q) => q,
+        Err(e) => return pack(STATUS_ERR, format!("query is not utf-8: {e}").as_bytes()),
+    };
+    with_handle(id, |rete| match rete_core::gql_to_sparql(rete, query) {
+        Ok(s) => match guard_complete(rete) {
+            Ok(()) => pack(STATUS_OK, s.as_bytes()),
             Err(e) => pack(STATUS_ERR, e.as_bytes()),
         },
         Err(e) => pack(STATUS_ERR, e.to_string().as_bytes()),

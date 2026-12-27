@@ -73,8 +73,7 @@ The `query` result is the same JSON envelope the browser client returns:
 
 `build(rdf, format, quotedTripleSyntax)` reads Turtle/TriG `<< … >>` in the
 surface you name, the values of `rete build --quoted-triple-syntax`:
-`"rdf-star"` (the default, same bytes as `build(rdf, format)`) or `"rdf12"`
-(`<<( s p o )>>` triple terms, `<< s p o >>` reifiers, `{| … |}` annotations,
+`"rdf12"` (the default, same bytes as `build(rdf, format)`: `<<( s p o )>>` triple terms, `<< s p o >>` reifiers, `{| … |}` annotations,
 `"…"@lang--dir` literals). The same file is a different graph under each, so
 you choose. `format` also takes `"trig"`.
 
@@ -82,6 +81,45 @@ you choose. `format` also takes `"trig"`.
 byte[] file = rete.build(
     "@prefix ex: <http://example.org/> .\n"
         + "<< ex:bob ex:knows ex:dave >> ex:source ex:wiki .", "ttl", "rdf12");
+```
+
+### Stored files
+
+`build(rdf, format, quotedTripleSyntax, blobsMin)` is `rete build --blobs=MIN`:
+every `xsd:base64Binary` literal of at least `blobsMin` decoded bytes goes into
+the file's blob section instead of the dictionary. `Rete.DEFAULT_BLOBS_MIN` is
+the CLI's 16 KiB, and `0` writes no section (what the shorter overloads do).
+Queries return the same literals; `fn:blobSize`, `fn:blobType` and `fn:blobRef`
+describe the stored file (see [Stored files](https://github.com/caviri/rete/blob/main/docs/stored-files.md)).
+
+```java
+byte[] file = rete.build(nt, "nt", "", Rete.DEFAULT_BLOBS_MIN);
+```
+
+### Sealed values and encrypted files
+
+`build(rdf, format, quotedTripleSyntax, blobsMin, sealKeyHex)` is `rete build --seal-key`: every
+canonical `xsd:base64Binary` literal is encrypted into the blob section (64 hex characters, or `null`
+for none). A value that cannot be sealed makes the build throw `ReteException`, with the count and
+the first subject. See [Sealed values](https://github.com/caviri/rete/blob/main/docs/sealed.md).
+
+`OpenOptions` carries what a graph is read with: `sealKey(hex or 32 bytes)` for sealed values,
+`identity(text)` for an age identity (an `AGE-SECRET-KEY-1...` line or the text of an identity
+file) and `passphrase(...)` for a file encrypted to one. Pass it to `Rete.load`, `openFile` or
+`openRemote`; it belongs to that `Rete`, so two graphs with different keys work in one JVM, and a
+federation reads each source with the source's own. A `.rete.age` is read by range, as a plain file:
+only the 64 KiB chunks a query touches are fetched and decrypted. Failures are `ReteException`s
+that name the problem: an age file without an identity, a wrong key (by its id), a failed MAC, a
+damaged chunk, a sealed item that does not open (by its offset). The options print without their
+secrets. `ReteSail` and `ReteEngine` take an `OpenOptions` too. See
+[Encrypted files](https://github.com/caviri/rete/blob/main/docs/encrypted-files.md).
+
+```java
+byte[] file = rete.build(nt, "nt", "", 0L, keyHex);
+OpenOptions keys = OpenOptions.none().sealKey(keyHex).identity(Files.readString(Path.of("age.txt")));
+try (Rete r = Rete.openFile(Path.of("graph.rete.age"), keys)) {
+    String json = r.query("SELECT * WHERE { ?s ?p ?o } LIMIT 5");
+}
 ```
 
 Anonymous blank nodes (`[]`, reifiers, annotations) get random labels. The
@@ -134,6 +172,11 @@ query against the **union default graph**: a pattern outside `GRAPH` matches the
 default graph and every named graph, a triple stored in several graphs counting
 once. It is not standard SPARQL, so it is off by default.
 
+`gql(gql)` (and `gql(file, gql)`) runs a GQL read query (`MATCH … RETURN …`)
+and returns the same JSON envelope as `query`. `gqlToSparql(…)` returns the
+SPARQL it becomes. Labels, edge labels and properties are looked up in the file
+by local name; see [GQL](../../docs/gql.md).
+
 Measured in this repo's Java image (`--memory=12g`, `-Xmx8g`, one fresh JVM per
 figure, peak RSS from the kernel's `VmHWM`, compiled engine):
 
@@ -148,6 +191,33 @@ figure, peak RSS from the kernel's `VmHWM`, compiled engine):
 
 "fails" is `ReteException: decompression failed: out of memory`, raised inside
 wasm with 8 GiB of JVM heap untouched.
+
+### Federation: one query over several files
+
+`Rete.federate` runs one SPARQL query over several open files
+(`openFile` / `openRemote`) and merges the answers. It is the union federation of
+`rete federate`: no joins across sources.
+
+```java
+try (Rete a = Rete.openFile(Path.of("cites-2021.rete"));
+     Rete b = Rete.openRemote(URI.create("https://example.org/cites-2024.rete"))) {
+    Federation fed = Rete.federate(List.of(a, b), query,
+            FederateOptions.defaults().withDisjoint(true).withMaxResultRows(10_000));
+    fed.result();    // merged result, the JSON envelope query() returns
+    fed.sources();   // per source: name, pruned, contributed, routingError
+}
+```
+
+A SELECT is a bag, ASK is an OR, CONSTRUCT triples are unioned. A source whose
+predicates cannot match the query is skipped (`withRoute(false)` turns that
+off). `ORDER BY`, `OFFSET` and `LIMIT` apply to the merged rows; `COUNT` and `SUM`
+merge only with `withDisjoint(true)`; what cannot merge (`AVG`, `GROUP_CONCAT`,
+`HAVING`) throws a `ReteException` that says why. The limits (`maxRowsHeld`,
+`maxFetchBytes`, `maxResultRows`) bound the federation as a whole and throw when
+run past; there is no time limit, since the engine has no clock in the JVM. The
+bytes a source's open fetched are not counted. The merge runs in a fresh engine
+instance that reads through the sources' files or connections, which stay open
+and yours to close. See [Federated queries](../../docs/federation.md).
 
 ### Streaming a scan — `scanCursor`
 
@@ -430,7 +500,8 @@ the wasm module (`ffi/src/lib.rs`):
   the module's linear memory.
 - `rete_seed_entropy(lo, hi)` — mixes 128 host bits into the engine's entropy
   source; `Rete` calls it once per instance, before anything else.
-- `rete_version()`, `rete_build(text,fmt)`, `rete_build_syntax(text,fmt,syntax)`,
+- `rete_version()`, `rete_build(text,fmt)`, `rete_build_syntax(text,fmt,syntax)`, `rete_build_blobs(text,fmt,syntax,blobsMin)`,
+  `rete_build_sealed(…, blobsMin, key)` (a 64-character hex seal key, or none),
   `rete_info(bytes)`,
   `rete_query(bytes,query)`, `rete_query_opts(bytes,query,flags)` (flag bit 0: the
   union default graph) — each returns a pointer to a result buffer laid out
@@ -460,12 +531,26 @@ satisfies it with an HTTP `Range` GET (`openRemote`) or a positional
 difference. This is the same shape the browser client uses — one
 `XhrRangeReader` whose bottom transport is either `fetch` or `Blob.slice()`.
 
+`rete_set_crypto(frame)` gives the instance its seal keys, age identities and passphrase
+(`[n][len,key]…[n][len,identity]…[len,passphrase]`, counts and lengths `u32` LE). It is called
+once, before anything is opened; every open of the instance, whole image or ranged, uses it, and an
+age file is decrypted below the block cache.
+
 Ranged querying uses a resident handle: `rete_ranged_open(file_len) -> id`, then
 `rete_handle_query(id, query)` / `rete_handle_scan_quads(id, …)` /
 `rete_handle_scan_in_graph(id, …, g)` / `rete_handle_graphs(id)` /
 `rete_handle_info(id)`, and `rete_handle_close(id)`. Opening once keeps the
 block cache warm across a query's many scans. (`rete_remote_open` remains as an
 alias of `rete_ranged_open`, for a host built against the older ABI.)
+
+### Federation
+
+`rete_federate(req, query, flags, max_rows_held, max_fetch_bytes, max_result_rows)`
+opens each source of the request (`[count: u32]`, then `[file_len: u64][name_len: u32][name]`
+and that source's crypto frame per source) and answers `[env_len: u32][envelope]` followed by the per-source
+report. Its sources are read through a second import,
+`env.rete_host_read_range_source(source: i32, offset: i64, len: i32, dest: i32) -> i32`,
+which is `rete_host_read_range` for the source at that position.
 
 ### Streaming cursors (the second piece of state)
 

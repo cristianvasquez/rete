@@ -76,6 +76,12 @@ fn legacy_image(n: usize, graphs: bool, text: bool, labels: bool, pyramid: bool)
 fn image(n: usize, graphs: bool, text: bool, labels: bool, pyramid: bool) -> Vec<u8> {
     let mut o = AssembleOptions::sectioned();
     o.with_text_index = text;
+    if text {
+        static WORDS: std::sync::OnceLock<crate::text_index::TextIndexScope> =
+            std::sync::OnceLock::new();
+        o.text_index_scope =
+            Some(WORDS.get_or_init(|| crate::text_index::TextIndexScope::default().words()));
+    }
     o.label_index = labels;
     o.with_pyramid = pyramid;
     o.graph_layout = GraphLayout::Quad;
@@ -896,10 +902,10 @@ fn a_reader_refuses_a_generation_it_does_not_know_by_name() {
     )
     .unwrap();
     let mut future = v7.clone();
-    future[4] = 9;
+    future[4] = 0x0a;
     let e = Rete::open(&future).err().expect("refused").to_string();
     assert!(
-        e.contains("0x09") && e.contains("0x05") && e.contains("0x08"),
+        e.contains("0x0a") && e.contains("0x05") && e.contains("0x09"),
         "{e}"
     );
 }

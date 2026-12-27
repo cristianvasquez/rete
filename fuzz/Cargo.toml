@@ -63,7 +63,3 @@ path = "fuzz_targets/derived.rs"
 test = false
 doc = false
 bench = false
-
-# The fix of chained arithmetic (`a - b + c`); see the root Cargo.toml.
-[patch.crates-io]
-spargebra = { path = "../vendor/spargebra" }

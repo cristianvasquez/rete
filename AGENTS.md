@@ -40,6 +40,11 @@ static documentation site.
   static JSON API and WebMCP tools. Node only (no dependencies); tested with
   `node --test plugins/semantic-site/test/semantic-site.test.mjs`. Every page it
   generates must register WebMCP tools; `site-check` fails one that does not.
+- `plugins/document2claims/`: a third plugin, also independent of rete — claim graphs of
+  scientific papers (spec, arXiv/Markdown readers, validator, RDF export, a bulk runner
+  for OpenAI-compatible APIs and the Codex CLI, gold scoring). Python stdlib (+ lxml for
+  arXiv); tested with `python -I -m unittest discover -s test` in `plugins/document2claims`.
+  The Codex route never uses `--yolo`: read-only sandbox, empty folder, user config off.
 
 ## Build And Test
 
@@ -65,6 +70,16 @@ docker compose run --rm dev cargo build -p rete-bench
 docker compose run --rm dev bash scripts/smoke.sh
 bash tests/shellcheck/run.sh
 ```
+
+### The torture harness
+
+`tests/torture` cross-checks rete against Oxigraph over every file layout the
+builder can write. It is its own Cargo project, outside the workspace, so none
+of the commands above compile it: a rete-core API change can leave it unable to
+build while they all pass (#644 did). CI's `torture` job builds it with
+`--locked` and runs standard mode; locally, `bash scripts/torture.sh --mode
+fast`. When a release moves the version, `tests/torture/Cargo.lock` moves with
+the other lockfiles.
 
 ### Shell scripts are linted
 

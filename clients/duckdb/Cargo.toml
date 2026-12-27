@@ -4,7 +4,7 @@
 # crates.io. Its version moves with the engine through scripts/sync_versions.py.
 [package]
 name = "rete-duckdb"
-version = "0.7.11"
+version = "0.9.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/caviri/rete"
@@ -34,7 +34,3 @@ serde_json = "1"
 lto = "thin"
 codegen-units = 4
 strip = true
-
-# The fix of chained arithmetic (`a - b + c`); see the root Cargo.toml.
-[patch.crates-io]
-spargebra = { path = "../../vendor/spargebra" }

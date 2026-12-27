@@ -15,30 +15,53 @@ use crate::bgp::{Binding, PatternTerm, TriplePattern};
 use crate::file::Rete;
 
 mod aggregate;
+mod correlated;
 mod diag;
 mod distinct;
 mod distinct_union;
 mod eval;
+pub(crate) use eval::{borrowed_index, merged_index};
 mod expr;
 mod fedmerge;
 mod lower;
+mod mathfn;
+pub(crate) mod num;
+pub(crate) use num::Number;
 mod par_agg;
 mod partition;
+#[rustfmt::skip]
+mod parser03;
 mod path;
 mod prefetch;
+mod seeded;
+mod service_file;
+mod spatial_query;
+mod text_query;
+mod vector_query;
+#[doc(hidden)]
+pub use service_file::{force_join, take_join_stats, ForcedJoin, JoinStats};
+pub use spatial_query::{
+    SpatialOp, SpatialQuerySpec, SPATIAL_INTERSECTS_IRI, SPATIAL_NEAR_IRI, SPATIAL_WITHIN_IRI,
+};
+pub use text_query::{TextExpr, TextQuerySpec, TEXT_QUERY_IRI};
+pub use vector_query::{VectorQuerySpec, RETE_NEAREST_IRI, VEC_NEAREST_IRI};
 mod ql;
 mod sparql12;
-mod value;
+pub(crate) mod value;
 
+pub use crate::guard::{Budget, BudgetExceeded, QueryLimits};
+use crate::ingest::QuotedTripleSurface;
 pub use diag::{warnings_json, QueryWarning, WarningSeverity};
 use eval::{
     ask_solution, instantiate, raw_solutions, run_select, run_select_communities, run_select_ids,
 };
-pub use fedmerge::FederationPlan;
+pub use fedmerge::{FederationPlan, RowMerge};
+pub(crate) use lower::query_predicates_and_form;
 use lower::{lower_pattern, lower_select, parse_query};
-pub use lower::{parse_select, query_predicates};
+pub use lower::{parse_select, parse_update, query_predicates};
 pub use par_agg::{query_threads, set_query_threads, sharded_queries};
 pub use partition::PartitionPlan;
+pub use sparql12::{dir_token, spell_triple_terms};
 // Re-exported so the sibling modules' `use super::*` can reach the evaluator
 // (expr's FILTER EXISTS evaluates a sub-plan via `eval_plan_in`).
 pub(crate) use eval::eval_plan_in;
@@ -68,6 +91,15 @@ pub enum SparqlError {
     /// merged from several sources' answers; the message says why and what to do instead.
     #[error("cannot federate this query: {0}")]
     Federation(String),
+    /// A `text:query` pattern that is malformed, uses query syntax that is not
+    /// supported, or cannot run against this file (no text index, a property or
+    /// graph the index does not cover, an edited view). The message says which.
+    #[error("{0}")]
+    TextQuery(String),
+    /// The query ran past one of its [`QueryLimits`]; it was stopped and no
+    /// partial result is returned.
+    #[error("{0}")]
+    Budget(crate::guard::BudgetExceeded),
 }
 
 /// A lowered SELECT query: solution modifiers plus the evaluation plan tree.
@@ -216,6 +248,16 @@ pub enum Plan {
     /// solutions, which then join with the surrounding pattern on shared
     /// variables (only the subquery's projected variables are visible outside).
     Subquery(Box<Select>),
+    /// `?s text:query …` — full-text search through the file's text index,
+    /// verified against the candidates' literals where the index alone is not
+    /// exact (see the `text_query` module).
+    TextQuery(Box<TextQuerySpec>),
+    /// `(?s ?score) rete:nearest …` — quantized IVF vector similarity search
+    /// through `P_VECTORS`.
+    VectorQuery(Box<VectorQuerySpec>),
+    /// `(?s ?geom) fn:spatialIntersects / fn:spatialWithin / fn:spatialNear …`
+    /// — 2D R-tree spatial index search through `P_SPATIAL`.
+    SpatialQuery(Box<SpatialQuerySpec>),
     /// `SERVICE [SILENT] <endpoint> { … }` — SPARQL 1.1 federated query. The
     /// inner pattern is shipped (as `query`, its re-serialized SPARQL text) to
     /// the remote endpoint through the file's attached
@@ -234,6 +276,12 @@ pub enum Plan {
         vars: Vec<String>,
         /// The inner pattern as a standalone `SELECT`, exactly what is sent.
         query: String,
+        /// The inner pattern itself, kept for the `.rete` case, where the
+        /// outer side's bindings are joined in as a `VALUES` block.
+        block: ServiceBlock,
+        /// The variables in scope of the block (a nested SELECT's hidden
+        /// variables excluded): the ones an outer binding may be pushed to.
+        scope: Vec<String>,
     },
 }
 
@@ -246,6 +294,10 @@ pub enum ServiceEndpoint {
     /// must bind it; each distinct IRI it takes gets one call.
     Var(String),
 }
+
+/// The inner graph pattern of a `SERVICE` block (opaque; see [`Plan::Service`]).
+#[derive(Debug, Clone)]
+pub struct ServiceBlock(pub(crate) std::sync::Arc<spargebra::algebra::GraphPattern>);
 
 /// The target of a `GRAPH` block.
 #[derive(Debug, Clone)]
@@ -319,6 +371,36 @@ pub enum Builtin {
     Ceil,
     Floor,
     Round,
+    /// `trunc` (OpenMath `rounding1`): toward zero, the type kept.
+    Trunc,
+    /// Unary minus; negates a double zero to `-0`.
+    Neg,
+    // XPath F&O 3.1 `math:` functions (`xsd:double` results).
+    MathPi,
+    MathExp,
+    MathExp10,
+    MathLog,
+    MathLog10,
+    MathPow,
+    MathSqrt,
+    MathSin,
+    MathCos,
+    MathTan,
+    MathAsin,
+    MathAcos,
+    MathAtan,
+    MathAtan2,
+    // OpenMath symbols with no SPARQL or `math:` equivalent.
+    /// `nums1#e`.
+    OmE,
+    /// `arith1#root(a, n)`.
+    OmRoot,
+    /// `transc1#log(base, x)`: the base comes first.
+    OmLog,
+    /// `minmax1#min` over one or more arguments.
+    OmMin,
+    /// `minmax1#max` over one or more arguments.
+    OmMax,
     Concat,
     SubStr,
     StrBefore,
@@ -336,6 +418,14 @@ pub enum Builtin {
     LangMatches,
     StrDt,
     StrLang,
+    // SPARQL 1.2 base-direction functions.
+    /// `LANGDIR(lit)` → `"ltr"` / `"rtl"`, or `""`.
+    LangDir,
+    /// `STRLANGDIR(str, lang, dir)`.
+    StrLangDir,
+    /// `hasLANG(lit)` / `hasLANGDIR(lit)` (boolean builtins).
+    HasLang,
+    HasLangDir,
     Iri,
     EncodeForUri,
     Replace,
@@ -376,9 +466,19 @@ pub enum Builtin {
     Geo3Contains,
     Geo3Within,
     Geo3Adjacent,
+    // Stored files (crate::blob): size, sniffed MIME type, file range.
+    BlobSize,
+    BlobType,
+    BlobRef,
+    IsSealed,
     // RDF-star / SPARQL-star: construct + inspect quoted triples (`<<s p o>>`).
     /// `TRIPLE(s, p, o)` → the quoted triple term.
     TripleTerm,
+    /// Internal: `TRIPLE(s, p, o)` without the term-kind checks, and total. The
+    /// lowering of a quoted pattern whose parts are bound by plain patterns
+    /// builds the token it looks up with this; a user's `TRIPLE()` is the checked
+    /// [`TripleTerm`](Self::TripleTerm).
+    QuotedToken,
     /// `isTRIPLE(t)` → whether `t` is a quoted triple (a boolean builtin).
     IsTriple,
     /// `SUBJECT(t)` / `PREDICATE(t)` / `OBJECT(t)` → the component of a quoted triple.
@@ -433,6 +533,9 @@ struct ExistsEntry {
     /// A fat BGP sub-plan probed per outer row instead of loaded (`None` when
     /// loading it whole is the cheaper plan).
     corr: Option<crate::bgp::CorrelatedProbe>,
+    /// A sub-plan with an expression that reads the outer row: evaluated for
+    /// each row that holds what it reads (`None` when no expression does).
+    by_row: Option<correlated::Correlated>,
 }
 
 /// An EXISTS sub-plan's solutions and their index, made once for all the
@@ -520,15 +623,33 @@ fn lexical(token: &str) -> String {
     crate::terms::literal_lexical(token).unwrap_or_else(|| token.to_string())
 }
 
-/// Numeric value of a term for SUM / AVG: a literal of a numeric datatype with
-/// a valid lexical form, else `None` — `"30"^^xsd:int` is 30, the string
-/// `"30"` is not a number (§18.5.1.3 folds `op:numeric-add`). The crate-visible
-/// name used by the row resolver's memoized parse.
-pub(crate) fn term_number(s: &str) -> Option<f64> {
-    value::numeric(s)
+/// Numeric value of a term for SUM / AVG and arithmetic: a literal of a numeric
+/// datatype with a valid lexical form, with its type, else `None`: `"30"^^xsd:int`
+/// is the integer 30, the string `"30"` is not a number (§18.5.1.3 folds
+/// `op:numeric-add`). The crate-visible name used by the row resolver's
+/// memoized parse.
+pub(crate) fn term_number(s: &str) -> Option<num::Number> {
+    value::number(s)
 }
 
 use crate::terms::as_number;
+
+/// CONSTRUCT and DESCRIBE answers show a stored file ([`crate::blob`]) as the
+/// base64 literal it was built from.
+fn expand_blobs(
+    rete: &Rete,
+    mut ts: Vec<(String, String, String)>,
+) -> Vec<(String, String, String)> {
+    let dict = rete.dictionary();
+    if dict.blobs().is_some() {
+        for t in &mut ts {
+            if crate::blob::is_ref_token(&t.2) {
+                t.2 = dict.expand_blob(std::mem::take(&mut t.2));
+            }
+        }
+    }
+    ts
+}
 
 /// The result of evaluating any SPARQL query form.
 #[derive(Debug, Clone)]
@@ -840,7 +961,7 @@ pub fn eval_select_communities(
     // See `eval_query`: a failed non-SILENT SERVICE call must become an error
     // (and must not linger to poison a later query on the same handle).
     match rete.take_service_error() {
-        Some(e) => Err(SparqlError::Service(e)),
+        Some(e) => Err(pending_error(e)),
         None => out,
     }
 }
@@ -878,6 +999,14 @@ pub struct QueryOpts {
     /// keeps its `FROM` dataset; `GRAPH ?g` still enumerates the named graphs
     /// exactly as before. See [`Select::union_default`].
     pub union_default_graph: bool,
+    /// Budgets for the query (rows held, bytes fetched, time, result rows); none
+    /// by default. Running past one fails the query with [`SparqlError::Budget`].
+    pub limits: QueryLimits,
+    /// How `<< s p o >>`, `~ r` and `{| … |}` are read in a query that has no
+    /// `VERSION` declaration: as SPARQL 1.2 reifiers (the default) or as
+    /// SPARQL-star quoted triples, for a file built with
+    /// `--quoted-triple-syntax rdf-star`. See [`QuotedTripleSurface`].
+    pub quoted_triple_syntax: QuotedTripleSurface,
 }
 
 /// [`eval_query`] with explicit [`QueryOpts`] — the single entry point the
@@ -891,12 +1020,16 @@ pub fn eval_query_with(
     // are counted on the side (see `diag`); `eval_query_with_warnings` reads
     // them, plain callers just never look.
     diag::begin();
-    let out = eval_query_inner(rete, query, opts);
+    let out = run_limited(opts, || {
+        let out = eval_query_inner(rete, query, opts)?;
+        check_result(&out)?;
+        Ok(out)
+    });
     // A failed non-SILENT SERVICE call is recorded out-of-band (the row
     // pipeline is infallible, like lazy tile fetches) — surface it here so a
     // partial answer is never returned as if it were complete.
     match rete.take_service_error() {
-        Some(e) => Err(SparqlError::Service(e)),
+        Some(e) => Err(pending_error(e)),
         None => out,
     }
 }
@@ -963,9 +1096,13 @@ pub fn eval_query_partitioned(
     keys: &[String],
 ) -> Result<(QueryOutput, Vec<QueryWarning>), SparqlError> {
     diag::begin();
-    let out = eval_partition_inner(rete, query, opts, partition::var_name(var), keys);
+    let out = run_limited(opts, || {
+        let out = eval_partition_inner(rete, query, opts, partition::var_name(var), keys)?;
+        check_result(&out)?;
+        Ok(out)
+    });
     let out = match rete.take_service_error() {
-        Some(e) => Err(SparqlError::Service(e)),
+        Some(e) => Err(pending_error(e)),
         None => out,
     }?;
     let warnings = diag::finish(&out);
@@ -1002,7 +1139,10 @@ fn eval_partition_inner(
         } => {
             let sel = chunk(lower_pattern(&pattern)?);
             let (ctx, sols) = raw_solutions(rete, &sel);
-            Ok(QueryOutput::Construct(instantiate(&ctx, &template, &sols)))
+            Ok(QueryOutput::Construct(expand_blobs(
+                rete,
+                instantiate(&ctx, &template, &sols),
+            )))
         }
         // `check` refused every other form.
         _ => Err(SparqlError::Unsupported(
@@ -1041,6 +1181,12 @@ impl SelectRows {
         }
     }
 
+    /// The projected variables and the rows as ids, for the id-level edge
+    /// projection ([`crate::edges`]).
+    pub(crate) fn raw(&self) -> (&[String], &[Vec<Option<crate::row::Val>>]) {
+        (&self.vars, &self.rows)
+    }
+
     /// The diagnostics the query raised, as [`eval_query_with_warnings`] reports
     /// them (the type errors a FILTER absorbed, a case-sensitivity hint for an
     /// empty result).
@@ -1072,7 +1218,8 @@ impl SelectRows {
         let start = offset.min(self.rows.len());
         let end = start.saturating_add(limit).min(self.rows.len());
         let window = &self.rows[start..end];
-        let resolver = crate::row::Resolver::new(rete.dictionary());
+        let resolver =
+            crate::row::Resolver::new(rete.dictionary()).with_typed_values(rete.typed_values());
         resolver.prefetch(window.iter().flat_map(|r| r.iter().flatten()));
         window
             .iter()
@@ -1142,8 +1289,7 @@ fn select_rows_with(
     sink: Option<&mut dyn RowSink>,
 ) -> Result<SelectRows, SparqlError> {
     diag::begin();
-    let parsed = parse_query(query)?;
-    let out = match parsed {
+    let out = run_limited(opts, || match parse_query(query)? {
         Query::Select {
             pattern, dataset, ..
         } => {
@@ -1153,6 +1299,7 @@ fn select_rows_with(
                 opts.reason,
             );
             let mut rows = run_select_ids(rete, &sel, sink);
+            crate::guard::result_rows(rows.len()).map_err(SparqlError::Budget)?;
             // The diagnostics only look at whether the result is empty.
             let probe = if rows.is_empty() {
                 Vec::new()
@@ -1165,12 +1312,27 @@ fn select_rows_with(
         _ => Err(SparqlError::Unsupported(
             "a result handle is for SELECT queries",
         )),
-    };
+    });
     // A failed non-SILENT SERVICE call must become an error, as in `eval_query`.
     match rete.take_service_error() {
-        Some(e) => Err(SparqlError::Service(e)),
+        Some(e) => Err(pending_error(e)),
         None => out,
     }
+}
+
+/// The error an evaluation recorded out-of-band (the row pipeline is
+/// infallible): a `text:query` that cannot run, or a failed `SERVICE` call.
+fn pending_error(recorded: String) -> SparqlError {
+    if let Some(msg) = recorded.strip_prefix(text_query::ERROR_MARK) {
+        return SparqlError::TextQuery(msg.to_string());
+    }
+    if let Some(msg) = recorded.strip_prefix(vector_query::ERROR_MARK) {
+        return SparqlError::TextQuery(msg.to_string());
+    }
+    if let Some(msg) = recorded.strip_prefix(spatial_query::ERROR_MARK) {
+        return SparqlError::TextQuery(msg.to_string());
+    }
+    SparqlError::Service(recorded)
 }
 
 /// Apply OWL 2 QL plan rewriting when reasoning is on (no-op otherwise). Reads a
@@ -1218,7 +1380,10 @@ fn eval_query_inner(rete: &Rete, query: &str, opts: QueryOpts) -> Result<QueryOu
         } => {
             let sel = maybe_reason(rete, apply_opts(lower_pattern(&pattern)?, opts), reason);
             let (ctx, sols) = raw_solutions(rete, &sel);
-            Ok(QueryOutput::Construct(instantiate(&ctx, &template, &sols)))
+            Ok(QueryOutput::Construct(expand_blobs(
+                rete,
+                instantiate(&ctx, &template, &sols),
+            )))
         }
         Query::Describe {
             pattern, dataset, ..
@@ -1281,7 +1446,10 @@ fn eval_query_inner(rete: &Rete, query: &str, opts: QueryOpts) -> Result<QueryOu
                     }
                 }
             }
-            Ok(QueryOutput::Construct(triples.into_iter().collect()))
+            Ok(QueryOutput::Construct(expand_blobs(
+                rete,
+                triples.into_iter().collect(),
+            )))
         }
     }
 }
@@ -1310,78 +1478,9 @@ fn eval_sparql_opts(
     let out = run_select(rete, &sel);
     // See `eval_query`: a failed non-SILENT SERVICE call must become an error.
     match rete.take_service_error() {
-        Some(e) => Err(SparqlError::Service(e)),
+        Some(e) => Err(pending_error(e)),
         None => Ok(out),
     }
-}
-
-/// Format a computed number as an N-Triples *typed* literal so the result
-/// serializer emits its datatype (SPARQL requires arithmetic/aggregates/numeric
-/// functions to yield typed numerics, not bare strings). Whole values are
-/// `xsd:integer`; fractional ones `xsd:decimal` — the common cases in the data
-/// (`xsd:double` would need operand-type tracking we don't carry through `f64`).
-pub(crate) fn fmt_num_typed(x: f64) -> String {
-    if x.fract() == 0.0 {
-        format!(
-            "\"{}\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-            x as i64
-        )
-    } else {
-        // Round to 15 significant digits before emitting the shortest form, so a
-        // sum/avg of decimals that lands on a binary-float artifact (e.g.
-        // 11.100000000000001) serializes as the intended "11.1".
-        let cleaned = round15(x);
-        format!("\"{cleaned}\"^^<http://www.w3.org/2001/XMLSchema#decimal>")
-    }
-}
-
-/// `x` rounded to 15 significant decimal digits: the `f64` nearest to that
-/// decimal, which is what `format!("{x:.14e}").parse()` gives.
-pub(crate) fn round15(x: f64) -> f64 {
-    round15_fast(x).unwrap_or_else(|| round15_exact(x))
-}
-
-/// [`round15`] through the decimal text: always right, about 140 ns.
-fn round15_exact(x: f64) -> f64 {
-    format!("{x:.14e}").parse().unwrap_or(x)
-}
-
-/// [`round15`] in arithmetic, when that is provably the same number; `None`
-/// otherwise (a magnitude outside `1e-7..1e15`, or digits too close to a tie
-/// to call), and the caller goes through the text.
-///
-/// `|x|` is scaled by a power of ten to an integer part of 15 digits. Both
-/// factors are exact, so the product is off by at most half an ulp, under
-/// 0.0625 below 2^50; a fraction further than that from one half rounds the
-/// way the exact decimal does. The rounded integer and the power of ten are
-/// exact as well, so their quotient is the `f64` nearest to the decimal.
-fn round15_fast(x: f64) -> Option<f64> {
-    const P10: [f64; 23] = [
-        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
-        1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-    ];
-    let a = x.abs();
-    if !(1e-7..1e15).contains(&a) {
-        return None;
-    }
-    // The decimal exponent; `log10` may be one off next to a power of ten.
-    let mut k = 14 - a.log10().floor() as i32;
-    let scaled = |k: i32| (0..=22).contains(&k).then(|| a * P10[k as usize]);
-    let mut y = scaled(k)?;
-    if y >= 1e15 {
-        k -= 1;
-        y = scaled(k)?;
-    } else if y < 1e14 {
-        k += 1;
-        y = scaled(k)?;
-    }
-    if !(1e14..1e15).contains(&y) {
-        return None;
-    }
-    if (y - y.floor() - 0.5).abs() < 0.1 {
-        return None;
-    }
-    Some((y.round() / P10[k as usize]).copysign(x))
 }
 
 /// Push a reverse through a path (reverses each predicate and swaps sequences).
@@ -1395,71 +1494,39 @@ fn reverse(ast: PathAst) -> PathAst {
     }
 }
 
+/// Run an evaluation under `limits` (see [`QueryLimits`]): a budget it runs past
+/// stops it with [`SparqlError::Budget`].
+fn run_limited<T>(
+    opts: QueryOpts,
+    f: impl FnOnce() -> Result<T, SparqlError>,
+) -> Result<T, SparqlError> {
+    let limits = opts.limits;
+    let f = || lower::with_surface(opts.quoted_triple_syntax, f);
+    // A time limit with no clock to read (wasm32 before `guard::set_clock`) cannot
+    // be kept: refused, not run unprotected.
+    crate::guard::supports(&limits).map_err(SparqlError::Unsupported)?;
+    match crate::guard::with_limits(limits, f) {
+        Ok(r) => r,
+        Err(e) => Err(SparqlError::Budget(e)),
+    }
+}
+
+/// The result-size limit, applied to a finished answer.
+fn check_result(out: &QueryOutput) -> Result<(), SparqlError> {
+    let n = match out {
+        QueryOutput::Select(_, rows) => rows.len(),
+        QueryOutput::Construct(triples) => triples.len(),
+        QueryOutput::Ask(_) => return Ok(()),
+    };
+    crate::guard::result_rows(n).map_err(SparqlError::Budget)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dictionary::DictionaryBuilder;
     use crate::index::GraphIndexBuilder;
     use crate::write_file_v05 as write_file;
-
-    /// The arithmetic rounding gives the number the decimal text gives, on
-    /// every value it accepts, and accepts most of them.
-    #[test]
-    fn round15_in_arithmetic_is_the_rounding_through_text() {
-        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let mut values: Vec<f64> = Vec::new();
-        for _ in 0..400_000 {
-            let r = next();
-            // Prices times a discount, sums of cents, and any double at all.
-            let price = (r % 10_000_000) as f64 / 100.0;
-            let disc = ((r >> 24) % 101) as f64 / 100.0;
-            values.push(price * (1.0 - disc));
-            values.push(price * disc * 1.07);
-            values.push(price / 3.0);
-            let exp = ((r >> 40) % 40) as i32 - 20;
-            values.push(((r >> 11) as f64 / (1u64 << 53) as f64) * 10f64.powi(exp));
-            values.push(f64::from_bits(r));
-            values.push(-price * 0.1);
-        }
-        for e in -9..17 {
-            let p = 10f64.powi(e);
-            for d in [
-                0.999_999_999_999_999_9,
-                1.0,
-                1.000_000_000_000_000_2,
-                9.999_999_999_999_995,
-            ] {
-                values.push(p * d);
-                values.push(-p * d);
-            }
-            values.push(p * 1.234_567_890_123_45);
-            values.push(p * 1.234_567_890_123_455);
-            values.push(p * 1.234_567_890_123_445);
-        }
-        let mut fast = 0usize;
-        let mut finite = 0usize;
-        for &x in &values {
-            if !x.is_finite() {
-                continue;
-            }
-            let exact = round15_exact(x);
-            assert_eq!(round15(x).to_bits(), exact.to_bits(), "{x:e}");
-            if (1e-7..1e15).contains(&x.abs()) {
-                finite += 1;
-                if let Some(v) = round15_fast(x) {
-                    assert_eq!(v.to_bits(), exact.to_bits(), "{x:e}");
-                    fast += 1;
-                }
-            }
-        }
-        assert!(fast * 10 > finite * 7, "{fast} of {finite} in arithmetic");
-    }
 
     fn rete_from(triples: &[(&str, &str, &str)]) -> Vec<u8> {
         let mut db = DictionaryBuilder::new();
@@ -2855,6 +2922,166 @@ mod tests {
         assert_eq!(n(bodies[0]), 100);
         assert_eq!(n(bodies[9]), 100);
         assert_eq!(n(bodies[11]), 200);
+    }
+
+    /// An EXISTS group whose FILTER, BIND, OPTIONAL condition or nested EXISTS
+    /// names a variable of the row it is asked about reads that row's value
+    /// (#551). The group was evaluated alone: the expression was an error in
+    /// each of its rows, it had no solution, and NOT EXISTS kept every row.
+    #[test]
+    fn exists_expression_reads_the_outer_row() {
+        const INT: &str = "^^<http://www.w3.org/2001/XMLSchema#integer>";
+        let e = |n: &str| format!("<http://ex/{n}>");
+        let mut t: Vec<(String, String, String)> = Vec::new();
+        for (x, v) in [("x1", 10), ("x2", 30), ("x3", 20)] {
+            t.push((e(x), e("v"), format!("\"{v}\"{INT}")));
+        }
+        t.push((e("r1"), e("contains"), e("x1")));
+        t.push((e("x1"), e("next"), e("x3")));
+        t.push((e("x3"), e("next"), e("x2")));
+        let refs: Vec<(&str, &str, &str)> = t
+            .iter()
+            .map(|(s, p, o)| (s.as_str(), p.as_str(), o.as_str()))
+            .collect();
+        let rete = Rete::open(&rete_from(&refs)).unwrap();
+        let xs = |body: &str| -> Vec<String> {
+            let q = format!("PREFIX ex: <http://ex/> SELECT ?x WHERE {{ ?x ex:v ?v {body} }}");
+            let at = |floor: f64| {
+                crate::bgp::with_probe_floor(floor, || {
+                    let (_, sols) = eval_sparql(&rete, &q).unwrap();
+                    let mut v: Vec<String> = sols
+                        .iter()
+                        .map(|b| {
+                            b["x"]
+                                .trim_start_matches("<http://ex/")
+                                .trim_end_matches('>')
+                                .into()
+                        })
+                        .collect();
+                    v.sort();
+                    v
+                })
+            };
+            let whole = at(f64::MAX);
+            assert_eq!(at(0.0), whole, "{body}");
+            whole
+        };
+        // The largest value, the usual way to ask for it; and the rest.
+        assert_eq!(
+            xs("FILTER NOT EXISTS { ?o ex:v ?w FILTER(?w > ?v) }"),
+            ["x2"]
+        );
+        assert_eq!(
+            xs("FILTER EXISTS { ?o ex:v ?w FILTER(?w > ?v) }"),
+            ["x1", "x3"]
+        );
+        // An equality with the outer subject: what MINUS answers.
+        let not_held = ["x2", "x3"];
+        assert_eq!(
+            xs("FILTER NOT EXISTS { ?r ex:contains ?e FILTER(?e = ?x) }"),
+            not_held
+        );
+        assert_eq!(xs("MINUS { ?r ex:contains ?x }"), not_held);
+        // A BIND that computes from the outer value.
+        assert_eq!(
+            xs("FILTER EXISTS { ?o ex:v ?w BIND(?v + 10 AS ?t) FILTER(?w = ?t) }"),
+            ["x1", "x3"]
+        );
+        // BOUND of an outer variable is true inside the group.
+        assert!(xs("FILTER NOT EXISTS { ?o ex:v ?w FILTER(BOUND(?v) && ?w = 30) }").is_empty());
+        // The condition of an OPTIONAL in the group.
+        assert_eq!(
+            xs("FILTER EXISTS { ?o ex:v ?w OPTIONAL { ?o ex:next ?n FILTER(?w > ?v) } FILTER(BOUND(?n)) }"),
+            ["x1"]
+        );
+        // An EXISTS inside the group's FILTER, whose pattern names the outer
+        // variable: `?b` must have the outer row's value, not any value.
+        assert_eq!(
+            xs("FILTER EXISTS { ?a ex:next ?b FILTER EXISTS { ?b ex:v ?v } }"),
+            ["x2", "x3"]
+        );
+        // A nested group: its FILTER does not see the group around it, but it
+        // does see the row.
+        assert_eq!(
+            xs("FILTER NOT EXISTS { ?o ex:next ?p { ?q ex:v ?w FILTER(?w > ?v) } }"),
+            ["x2"]
+        );
+        // Under UNION, MINUS and GRAPH inside the group (this file has no
+        // named graph, so the last group has no solution).
+        assert_eq!(
+            xs("FILTER EXISTS { { ?o ex:v ?w FILTER(?w > ?v) } UNION { ?o ex:next ?x FILTER(?v > 25) } }"),
+            ["x1", "x2", "x3"]
+        );
+        assert_eq!(
+            xs("FILTER EXISTS { ?o ex:v ?w MINUS { ?o ex:v ?u FILTER(?u <= ?v) } }"),
+            ["x1", "x3"]
+        );
+        assert_eq!(
+            xs("FILTER NOT EXISTS { GRAPH ?g { ?o ex:v ?w FILTER(?w > ?v) } }"),
+            ["x1", "x2", "x3"]
+        );
+        // Rows that ask the same thing ask once: `x1` and `x3` each come
+        // twice, one row per triple.
+        assert_eq!(
+            xs(". ?x ?p ?z FILTER NOT EXISTS { ?o ex:v ?w FILTER(?w > ?v) }"),
+            ["x2"]
+        );
+        // Groups that read nothing of the row in an expression: as before.
+        assert_eq!(
+            xs("FILTER NOT EXISTS { ?x ex:v ?w FILTER(?w > 15) }"),
+            ["x1"]
+        );
+        assert_eq!(
+            xs("FILTER EXISTS { ?x ex:next ?y FILTER(?x != ex:x1) }"),
+            ["x3"]
+        );
+        assert_eq!(
+            xs("FILTER NOT EXISTS { ?o ex:v ?w FILTER(?w > 25) }"),
+            [""; 0]
+        );
+
+        // In value position, and under an aggregate.
+        let one = |q: &str| {
+            let (_, sols) = eval_sparql(&rete, &format!("PREFIX ex: <http://ex/> {q}")).unwrap();
+            sols.iter()
+                .map(|b| b.values().cloned().collect::<Vec<_>>().join(" "))
+                .collect::<Vec<_>>()
+        };
+        let t = "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>";
+        let f = "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>";
+        assert_eq!(
+            one("SELECT ?top WHERE { ?x ex:v ?v BIND(NOT EXISTS { ?o ex:v ?w FILTER(?w > ?v) } AS ?top) } ORDER BY ?x"),
+            [f, t, f]
+        );
+        assert_eq!(
+            one("SELECT (COUNT(?x) AS ?n) WHERE { ?x ex:v ?v FILTER NOT EXISTS { ?o ex:v ?w FILTER(?w > ?v) } }"),
+            [format!("\"1\"{INT}")]
+        );
+
+        // Many rows: each asks with its own values, and the patterns under the
+        // expression are looked up with them.
+        let people = people();
+        let n = |body: &str| {
+            let q = format!("PREFIX ex: <http://ex/> SELECT ?s WHERE {{ ?s ex:age ?a {body} }}");
+            let whole = rows_at(&people, &q, f64::MAX);
+            assert_eq!(rows_at(&people, &q, 0.0), whole, "{body}");
+            whole.len()
+        };
+        // The ages are strings here: "98" is the last of them.
+        assert_eq!(n("FILTER NOT EXISTS { ?t ex:age ?b FILTER(?b > ?a) }"), 1);
+        // The last of each class: the patterns are looked up once per class.
+        assert_eq!(
+            n("; a ?c FILTER NOT EXISTS { ?t a ?c ; ex:age ?b FILTER(?b > ?a) }"),
+            3
+        );
+        assert_eq!(
+            n("FILTER NOT EXISTS { ?s ex:knows ?o . ?o ex:name ?m FILTER(?m != ?a) }"),
+            0
+        );
+        assert_eq!(
+            n("FILTER NOT EXISTS { ?s ex:knows ?o . ?o ex:name ?m FILTER(?m = ?a) }"),
+            100
+        );
     }
 
     /// EXISTS in value position — a BIND, a projected expression, a

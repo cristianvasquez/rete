@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::chunk_cache::ChunkCache;
-use crate::dict::{ChunkedSection, DictSectionBuilder, Lookup, MultiChunkBulkLoader};
+use crate::dict::{ChunkedSection, DictSectionBuilder, MultiChunkBulkLoader};
 use crate::term_order::TermOrder;
 use crate::terms::{NodeId, ObjectId, PredicateId, SubjectId};
 use std::sync::Arc;
@@ -376,6 +376,7 @@ pub struct Dictionary {
     /// shared, subjects, objects, predicates.
     sections: [ChunkedSection; 4],
     shared_len: u32,
+    shared_len_u64: u64,
     /// Whether any term is an RDF-star quoted triple (`<< … >>`). Set at build
     /// time (from the observed terms); `false` on the read path, where the
     /// header's `FLAG_HAS_QUOTED_TRIPLES` is the source of truth instead.
@@ -388,6 +389,16 @@ pub struct Dictionary {
     /// Rebuilds the terms of the subject-only chunks the file stores no body
     /// for (a derived IRI family, [`crate::derived`]); `None` when it has none.
     derived: Option<crate::derived::DerivedTerms>,
+    /// Terms of local edits that the file does not hold, with ids above every
+    /// range of the file's own (see [`crate::overlay`]); `None` without edits,
+    /// and then no lookup or decode looks at it.
+    pub(crate) overlay: Option<Box<crate::overlay::TermOverlay>>,
+    /// The file's blob section ([`crate::blob`]), when it has one: reference
+    /// terms expand through it at the output boundary.
+    blobs: Option<crate::blob::BlobStore>,
+    /// Structured `(s_node, p_id, o_node)` triple-terms section
+    /// ([`crate::triple_terms`]), when `P_TRIPLE_TERMS` is present.
+    triple_terms: Option<Arc<crate::triple_terms::TripleTerms>>,
 }
 
 /// Which object ids are literals. The literals of a section are one run of
@@ -453,13 +464,18 @@ impl Dictionary {
     /// Rebuild from four already-chunked sections (the remote lazy-open path).
     pub fn from_chunked_sections(sections: [ChunkedSection; 4]) -> Self {
         let shared_len = sections[0].term_count();
+        let shared_len_u64 = sections[0].term_count_u64();
         Dictionary {
             sections,
             shared_len,
+            shared_len_u64,
             has_quoted_triples: false,
             multi_bulk: None,
             literal_objects: std::sync::OnceLock::new(),
             derived: None,
+            overlay: None,
+            blobs: None,
+            triple_terms: None,
         }
     }
 
@@ -516,6 +532,135 @@ impl Dictionary {
 
     /// Hand a dictionary with derived families the index it reads their inputs
     /// from. Until it has one, a derived term does not resolve.
+    /// Attach the file's blob section ([`crate::blob`]).
+    pub fn with_blobs(mut self, store: crate::blob::BlobStore) -> Self {
+        self.blobs = Some(store);
+        self
+    }
+
+    /// The file's blob section, if it has one.
+    pub fn blobs(&self) -> Option<&crate::blob::BlobStore> {
+        self.blobs.as_ref()
+    }
+
+    /// [`for_each_object_raw`](Self::for_each_object_raw) with each term's object id.
+    pub fn for_each_object_raw_id(&self, mut f: impl FnMut(ObjectId, &str)) {
+        for id in 1..=self.shared_len {
+            if let Some(t) = self.sections[0].term(id) {
+                f(id, &t);
+            }
+        }
+        for id in 1..=self.object_only_count() {
+            if let Some(t) = self.sections[2].term(id) {
+                f(self.shared_len + id, &t);
+            }
+        }
+    }
+
+    /// Calls `f(object id, token)` for every object term in `[lo, hi)` of the
+    /// section order (shared section, then object-only): a range scan by prefix,
+    /// two binary searches per section. `None` when a chunk cannot be read.
+    pub fn for_each_object_between(
+        &self,
+        lo: &str,
+        hi: &str,
+        mut f: impl FnMut(ObjectId, &str),
+    ) -> Option<()> {
+        for (si, base) in [(0usize, 0u32), (2usize, self.shared_len)] {
+            let sec = &self.sections[si];
+            let (a, b) = (sec.rank(lo)?, sec.rank(hi)?);
+            for id in a.checked_add(1)?..=b {
+                let t = sec.term(id)?;
+                f(base.checked_add(id)?, &t);
+            }
+        }
+        Some(())
+    }
+
+    /// Every object term as the file holds it: a reference term is not expanded.
+    /// For checks that open each stored item.
+    pub fn for_each_object_raw(&self, mut f: impl FnMut(&str)) {
+        for id in 1..=self.shared_len {
+            if let Some(t) = self.sections[0].term(id) {
+                f(&t);
+            }
+        }
+        for id in 1..=self.object_only_count() {
+            if let Some(t) = self.sections[2].term(id) {
+                f(&t);
+            }
+        }
+    }
+
+    /// Attach the file's structured triple-terms section ([`crate::triple_terms`]).
+    pub fn with_triple_terms(mut self, tt: Arc<crate::triple_terms::TripleTerms>) -> Self {
+        self.triple_terms = Some(tt);
+        self
+    }
+
+    /// The file's structured triple-terms section, if `P_TRIPLE_TERMS` is set.
+    pub fn triple_terms(&self) -> Option<&crate::triple_terms::TripleTerms> {
+        self.triple_terms.as_deref()
+    }
+
+    /// Every stored [`crate::blob::BlobRef`] in this dictionary, ordered by
+    /// section offset (`rel`), without reading or expanding `BLOB_DATA`.
+    pub fn stored_blob_refs(&self) -> Vec<crate::blob::BlobRef> {
+        if self.blobs.is_none() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for si in [0usize, 2usize] {
+            let sec = &self.sections[si];
+            if sec.term_count() == 0 {
+                continue;
+            }
+            let (lo, hi) = if sec.order() == TermOrder::Sparql {
+                let start = sec
+                    .rank("\"0\"^^<http://a>")
+                    .map(|r| r + 1)
+                    .or_else(|| sec.groups().map(|g| g.text_end() + 1))
+                    .unwrap_or(1);
+                let end = sec
+                    .rank("\":\"^^<http://a>")
+                    .or_else(|| sec.groups().map(|g| g.lit_end()))
+                    .unwrap_or_else(|| sec.term_count());
+                (start, end)
+            } else {
+                (1, sec.term_count())
+            };
+            if lo > hi {
+                continue;
+            }
+            for batch_start in (lo..=hi).step_by(4096) {
+                let batch_end = (batch_start + 4095).min(hi);
+                let mut jobs: Vec<(u32, usize)> = (batch_start..=batch_end)
+                    .enumerate()
+                    .map(|(slot, id)| (id, slot))
+                    .collect();
+                sec.for_each_resolved(&mut jobs, &mut |_, bytes| {
+                    if let Ok(s) = std::str::from_utf8(bytes) {
+                        if let Some(r) = crate::blob::BlobRef::parse_token(s) {
+                            out.push(r);
+                        }
+                    }
+                });
+            }
+        }
+        out.sort_unstable_by_key(|r| r.rel);
+        out.dedup_by_key(|r| r.rel);
+        out
+    }
+
+    /// A term token as the output shows it: a reference term expanded to the
+    /// `xsd:base64Binary` literal it stands for; any other token unchanged.
+    pub fn expand_blob(&self, t: String) -> String {
+        match &self.blobs {
+            Some(b) if crate::blob::is_ref_token(&t) => b.expand(&t).unwrap_or(t),
+            _ => t,
+        }
+    }
+
     pub fn wire_derived(&self, index: Arc<crate::index::GraphIndex>) {
         if let Some(d) = &self.derived {
             d.wire(index);
@@ -525,18 +670,6 @@ impl Dictionary {
     /// The subject-only chunk holding section-local id `local`.
     pub(crate) fn subject_only_chunk(&self, local: u32) -> Option<usize> {
         self.sections[1].chunk_of_id(local)
-    }
-
-    /// The term of subject-only id `local`: stored, or rebuilt when its chunk is
-    /// one the file derives.
-    fn subject_only_term(&self, local: u32) -> Option<String> {
-        if let Some(t) = self.sections[1].term(local) {
-            return Some(t);
-        }
-        match &self.derived {
-            Some(d) if self.sections[1].id_is_elided(local) => d.term(self, local),
-            _ => None,
-        }
     }
 
     /// After a section's `resolve_into`: fill the jobs of subject-only ids in
@@ -550,6 +683,23 @@ impl Dictionary {
             .collect();
         if !todo.is_empty() {
             d.terms(self, &todo, out);
+        }
+    }
+
+    /// Fill any elided slots of node section `si` (`0..3`) — both `0x09` Group 4
+    /// triple-term elided chunks and `0x08` derived subject-only IRI chunks.
+    fn fill_elided_section(&self, si: usize, jobs: &[(u32, usize)], out: &mut [Option<String>]) {
+        if let Some(tt) = &self.triple_terms {
+            if self.sections[si].has_elided() {
+                for &(id, slot) in jobs {
+                    if out[slot].is_none() && self.sections[si].id_is_elided_u64(id as u64) {
+                        out[slot] = tt.term_in_section(self, si, id as u64);
+                    }
+                }
+            }
+        }
+        if si == 1 {
+            self.fill_derived(jobs, out);
         }
     }
 
@@ -648,8 +798,12 @@ impl Dictionary {
     }
 
     /// Total number of distinct terms across all four sections.
-    pub fn term_count(&self) -> u32 {
-        self.sections.iter().map(|s| s.term_count()).sum()
+    pub fn term_count(&self) -> u64 {
+        let base: u64 = self.sections.iter().map(|s| s.term_count_u64()).sum();
+        match &self.overlay {
+            Some(ov) => base.saturating_add(ov.term_count() as u64),
+            None => base,
+        }
     }
 
     /// Set the byte cap of the shared chunk cache (bounded-export phase 2).
@@ -728,6 +882,53 @@ impl Dictionary {
     /// query". No-op for a local dictionary (every chunk is already resident).
     pub fn prefetch_terms(&self, node_ids: &[u32], predicate_ids: &[u32]) {
         self.prefetch_terms_batched(node_ids, predicate_ids, usize::MAX);
+    }
+
+    /// 64-bit twin of [`Self::prefetch_terms`].
+    pub fn prefetch_terms_u64(&self, node_ids: &[u64], predicate_ids: &[u64]) {
+        self.prefetch_terms_batched_u64(node_ids, predicate_ids, usize::MAX);
+    }
+
+    /// 64-bit twin of [`Self::prefetch_terms_batched`].
+    pub fn prefetch_terms_batched_u64(
+        &self,
+        node_ids: &[u64],
+        predicate_ids: &[u64],
+        batch: usize,
+    ) {
+        if self.derived.is_some() {
+            let locals: Vec<u32> = node_ids
+                .iter()
+                .filter_map(|&n| match self.node_section_id_u64(n) {
+                    Some((1, local)) => u32::try_from(local).ok(),
+                    _ => None,
+                })
+                .collect();
+            self.prefetch_derived(locals);
+        }
+        let mut leaves: [Vec<usize>; 4] = Default::default();
+        for &n in node_ids {
+            if let Some((si, local)) = self.node_section_id_u64(n) {
+                leaves[si].extend(self.sections[si].leaf_of_id_u64(local));
+            }
+        }
+        for &p in predicate_ids {
+            leaves[3].extend(self.sections[3].leaf_of_id_u64(p));
+        }
+        self.fault_leaves(&leaves);
+        let mut want: [std::collections::BTreeSet<usize>; 4] = Default::default();
+        for &n in node_ids {
+            if let Some((si, ci)) = self.node_chunk_u64(n) {
+                want[si].insert(ci);
+            }
+        }
+        for &p in predicate_ids {
+            if let Some(ci) = self.sections[3].chunk_of_id_u64(p) {
+                want[3].insert(ci);
+            }
+        }
+        let want: [Vec<usize>; 4] = want.map(|set| set.into_iter().collect());
+        self.prefetch_sections(&want, batch);
     }
 
     /// [`prefetch_terms`](Self::prefetch_terms), faulting at most `batch` chunks
@@ -903,28 +1104,41 @@ impl Dictionary {
     /// The `(section, chunk)` holding a unified node id — mirrors the section
     /// routing in [`node_term`](Self::node_term).
     fn node_chunk(&self, node: u32) -> Option<(usize, usize)> {
-        let (si, local) = self.node_section_id(node)?;
-        Some((si, self.sections[si].chunk_of_id(local)?))
+        self.node_chunk_u64(node as u64)
+    }
+
+    fn node_chunk_u64(&self, node: u64) -> Option<(usize, usize)> {
+        let (si, local) = self.node_section_id_u64(node)?;
+        Some((si, self.sections[si].chunk_of_id_u64(local)?))
     }
 
     /// The `(section, section-local id)` of a unified node id — mirrors the
     /// section routing in [`node_term`](Self::node_term).
     fn node_section_id(&self, node: u32) -> Option<(usize, u32)> {
-        let su = self.subject_only_count();
-        let id = node.checked_add(1)?; // `node` may come from a corrupt tile
-        Some(if node < self.shared_len.saturating_add(su) {
-            // subject_term(id)
-            if id <= self.shared_len {
+        let (si, local) = self.node_section_id_u64(node as u64)?;
+        Some((si, u32::try_from(local).ok()?))
+    }
+
+    /// 64-bit `(section, 1-based local id)` for a unified node id in `0..S+Su+Oo`.
+    pub fn node_section_id_u64(&self, node: u64) -> Option<(usize, u64)> {
+        if node >= self.base_node_count_u64() {
+            return None; // out of range or an overlay edit's term
+        }
+        let s = self.shared_len_u64;
+        let su = self.subject_only_count_u64();
+        let id = node.checked_add(1)?;
+        Some(if node < s.saturating_add(su) {
+            if id <= s {
                 (0, id)
             } else {
-                (1, id - self.shared_len)
+                (1, id - s)
             }
         } else {
-            let id = id - su; // object_term(id)
-            if id <= self.shared_len {
+            let id = id - su;
+            if id <= s {
                 (0, id)
             } else {
-                (2, id - self.shared_len)
+                (2, id - s)
             }
         })
     }
@@ -934,9 +1148,19 @@ impl Dictionary {
         self.shared_len
     }
 
+    /// Exact 64-bit number of shared terms `S`.
+    pub fn shared_count_u64(&self) -> u64 {
+        self.shared_len_u64
+    }
+
     /// Number of subject-only terms `Su`.
     pub fn subject_only_count(&self) -> u32 {
         self.sections[1].term_count()
+    }
+
+    /// Exact 64-bit number of subject-only terms `Su`.
+    pub fn subject_only_count_u64(&self) -> u64 {
+        self.sections[1].term_count_u64()
     }
 
     /// Number of object-only terms `Oo`.
@@ -944,9 +1168,19 @@ impl Dictionary {
         self.sections[2].term_count()
     }
 
+    /// Exact 64-bit number of object-only terms `Oo`.
+    pub fn object_only_count_u64(&self) -> u64 {
+        self.sections[2].term_count_u64()
+    }
+
     /// Number of predicate terms.
     pub fn predicate_count(&self) -> u32 {
         self.sections[3].term_count()
+    }
+
+    /// Exact 64-bit number of predicate terms `P`.
+    pub fn predicate_count_u64(&self) -> u64 {
+        self.sections[3].term_count_u64()
     }
 
     /// [`subject_term`](Self::subject_term) for many ids at once: one
@@ -984,6 +1218,21 @@ impl Dictionary {
                 rest.push((id - self.shared_len, slot));
             }
         }
+        if self.sections[0].has_elided() || self.sections[2].has_elided() {
+            shared.sort_unstable();
+            rest.sort_unstable();
+            for (id, slot) in shared {
+                if let Some(t) = self.node_section_term_u64(0, id as u64) {
+                    each(slot, &t);
+                }
+            }
+            for (id, slot) in rest {
+                if let Some(t) = self.node_section_term_u64(2, id as u64) {
+                    each(slot, &t);
+                }
+            }
+            return;
+        }
         let mut text = |slot: usize, bytes: &[u8]| each(slot, &String::from_utf8_lossy(bytes));
         self.sections[0].for_each_resolved(&mut shared, &mut text);
         self.sections[2].for_each_resolved(&mut rest, &mut text);
@@ -996,8 +1245,20 @@ impl Dictionary {
         let mut out = vec![None; ids.len()];
         let mut shared = Vec::new();
         let mut rest = Vec::new();
+        // Ids of local edits' terms (above the file's own) decode one by one.
+        let last = match (&self.overlay, own) {
+            (None, _) => u32::MAX,
+            (Some(_), 1) => self.shared_len.saturating_add(self.subject_only_count()),
+            (Some(_), _) => self.shared_len.saturating_add(self.object_only_count()),
+        };
         for (slot, &id) in ids.iter().enumerate() {
-            if id <= self.shared_len {
+            if id > last {
+                out[slot] = if own == 1 {
+                    self.subject_term(id)
+                } else {
+                    self.object_term(id)
+                };
+            } else if id <= self.shared_len {
                 shared.push((id, slot));
             } else {
                 rest.push((id - self.shared_len, slot));
@@ -1005,9 +1266,8 @@ impl Dictionary {
         }
         self.sections[0].resolve_into(&mut shared, &mut out);
         self.sections[own].resolve_into(&mut rest, &mut out);
-        if own == 1 {
-            self.fill_derived(&rest, &mut out);
-        }
+        self.fill_elided_section(0, &shared, &mut out);
+        self.fill_elided_section(own, &rest, &mut out);
         out
     }
 
@@ -1021,11 +1281,34 @@ impl Dictionary {
 
     /// Total distinct graph nodes `N = S + Su + Oo`.
     pub fn node_count(&self) -> u32 {
-        // Saturating: the counts come from the file, and three hostile ones can
-        // sum past u32 (a panic in debug builds, a wrong count in release).
-        self.shared_len
-            .saturating_add(self.subject_only_count())
-            .saturating_add(self.object_only_count())
+        match &self.overlay {
+            Some(ov) => ov.node_count(),
+            None => self.base_node_count(),
+        }
+    }
+
+    /// Exact 64-bit total distinct graph nodes `N = S + Su + Oo`.
+    pub fn node_count_u64(&self) -> u64 {
+        match &self.overlay {
+            Some(ov) => {
+                let extra = ov.node_count().saturating_sub(self.base_node_count()) as u64;
+                self.base_node_count_u64().saturating_add(extra)
+            }
+            None => self.base_node_count_u64(),
+        }
+    }
+
+    /// The nodes of the file itself, `S + Su + Oo`: an id at or past it is
+    /// a local edit's ([`crate::overlay`]).
+    pub(crate) fn base_node_count(&self) -> u32 {
+        u32::try_from(self.base_node_count_u64()).unwrap_or(u32::MAX)
+    }
+
+    /// Exact 64-bit base node count `S + Su + Oo` (never overflows across the `2^32` boundary).
+    pub fn base_node_count_u64(&self) -> u64 {
+        self.shared_len_u64
+            .saturating_add(self.subject_only_count_u64())
+            .saturating_add(self.object_only_count_u64())
     }
 
     /// Unified node ID for a subject-role ID. Shared and subject-only IDs are
@@ -1036,16 +1319,29 @@ impl Dictionary {
         sid.saturating_sub(1)
     }
 
+    /// 64-bit unified node ID for a 1-based subject-role ID (`sid - 1`).
+    pub fn subject_id_to_node_u64(&self, sid: u64) -> u64 {
+        sid.saturating_sub(1)
+    }
+
     /// The subject-role ID of a unified node ID, when the node is a subject
     /// (shared or subject-only): the inverse of [`Self::subject_node`]. An
     /// object-only node has none. No term is decoded.
     pub fn node_subject_id(&self, node: NodeId) -> Option<SubjectId> {
-        (node < self.shared_len.saturating_add(self.subject_only_count())).then(|| node + 1)
+        if node < self.shared_len.saturating_add(self.subject_only_count()) {
+            return Some(node + 1);
+        }
+        self.overlay.as_ref()?.node_subject_id(self, node)
     }
 
     /// Unified node ID for an object-role ID: shared stay at `oid-1`, object-only
     /// IDs are shifted past the subject-only block.
     pub fn object_node(&self, oid: ObjectId) -> NodeId {
+        if let Some(ov) = &self.overlay {
+            if let Some(node) = ov.object_node(oid) {
+                return node;
+            }
+        }
         if oid <= self.shared_len {
             oid.saturating_sub(1)
         } else {
@@ -1056,55 +1352,85 @@ impl Dictionary {
         }
     }
 
+    /// 64-bit unified node ID for a 1-based object-role ID: shared (`1..=S`) map
+    /// to `oid - 1`, object-only (`S+1..=S+Oo`) shift past `Su` to `oid - 1 + Su`.
+    pub fn object_id_to_node_u64(&self, oid: u64) -> u64 {
+        if let Some(ov) = &self.overlay {
+            if let Ok(oid32) = u32::try_from(oid) {
+                if let Some(node) = ov.object_node(oid32) {
+                    return node as u64;
+                }
+            }
+        }
+        if oid <= self.shared_len_u64 {
+            oid.saturating_sub(1)
+        } else {
+            oid.saturating_sub(1)
+                .saturating_add(self.subject_only_count_u64())
+        }
+    }
+
     /// [`node_term`](Self::node_term) for a caller that decodes many nodes
     /// (see [`crate::dict::ChunkedSection::term_held`]): `hold` is the
     /// caller's, one per dictionary.
-    pub(crate) fn node_term_held(&self, node: NodeId, hold: &mut TermHold) -> Option<String> {
-        let su = self.subject_only_count();
-        let id = node.checked_add(1)?;
-        let (si, local) = if node < self.shared_len {
-            (0, id)
-        } else if node < self.shared_len.saturating_add(su) {
-            (1, id - self.shared_len)
-        } else {
-            // An object id past the shared section, as `object_term` splits it.
-            let oid = id - su;
-            if oid <= self.shared_len {
-                (0, oid)
-            } else {
-                (2, oid - self.shared_len)
+    pub(crate) fn node_term_held_u64(&self, node: u64, hold: &mut TermHold) -> Option<String> {
+        if let Some(ov) = &self.overlay {
+            if node >= self.base_node_count_u64() {
+                return u32::try_from(node).ok().and_then(|n| ov.node_term(self, n));
             }
-        };
-        if let Some(t) = self.sections[si].term_held(local, &mut hold.0[si]) {
+        }
+        let (si, local) = self.node_section_id_u64(node)?;
+        if let Some(t) = self.sections[si].term_held_u64(local, &mut hold.0[si]) {
             return Some(t);
+        }
+        if !self.sections[si].id_is_elided_u64(local) {
+            return None;
+        }
+        if let Some(tt) = &self.triple_terms {
+            if let Some(t) = tt.term_in_section(self, si, local) {
+                return Some(t);
+            }
         }
         // A subject-only id in a chunk the file derives (`crate::derived`)
         // stores no text: rebuild it, as `subject_only_term` does for the
         // unheld path.
         match &self.derived {
-            Some(d) if si == 1 && self.sections[1].id_is_elided(local) => d.term(self, local),
+            Some(d) if si == 1 => u32::try_from(local).ok().and_then(|l| d.term(self, l)),
             _ => None,
         }
     }
 
-    /// [`predicate_term`](Self::predicate_term), as [`Self::node_term_held`].
-    pub(crate) fn predicate_term_held(
-        &self,
-        id: PredicateId,
-        hold: &mut TermHold,
-    ) -> Option<String> {
-        self.sections[3].term_held(id, &mut hold.0[3])
+    /// [`predicate_term`](Self::predicate_term), as [`Self::node_term_held_u64`].
+    pub(crate) fn predicate_term_held_u64(&self, id: u64, hold: &mut TermHold) -> Option<String> {
+        if let Some(ov) = &self.overlay {
+            if id > self.predicate_count_u64() {
+                return u32::try_from(id)
+                    .ok()
+                    .and_then(|p| ov.predicate_term(self, p));
+            }
+        }
+        self.sections[3].term_held_u64(id, &mut hold.0[3])
     }
 
     /// Resolve a unified node ID back to its term.
     pub fn node_term(&self, node: NodeId) -> Option<String> {
-        let su = self.subject_only_count();
-        // Checked: `node` may come from a corrupt tile.
+        self.node_to_term_u64(node as u64)
+    }
+
+    /// Resolve a 64-bit unified node ID (`0..S+Su+Oo`) back to its term string.
+    pub fn node_to_term_u64(&self, node: u64) -> Option<String> {
+        if let Some(ov) = &self.overlay {
+            if node >= self.base_node_count_u64() {
+                return u32::try_from(node).ok().and_then(|n| ov.node_term(self, n));
+            }
+        }
+        let s = self.shared_len_u64;
+        let su = self.subject_only_count_u64();
         let id = node.checked_add(1)?;
-        if node < self.shared_len.saturating_add(su) {
-            self.subject_term(id)
+        if node < s.saturating_add(su) {
+            self.subject_term_u64(id)
         } else {
-            self.object_term(id - su)
+            self.object_term_u64(id - su)
         }
     }
 
@@ -1112,13 +1438,18 @@ impl Dictionary {
     /// will touch — one coalesced read per section instead of a blocking round
     /// trip per id. Purely a cache warmer (resident sections no-op).
     pub fn prefetch_subject_terms(&self, ids: &[SubjectId]) {
+        // An edit's subject id (above the file's) has nothing to fetch.
+        let last = match &self.overlay {
+            Some(_) => self.shared_len.saturating_add(self.subject_only_count()),
+            None => u32::MAX,
+        };
         self.prefetch_derived(
             ids.iter()
-                .filter(|&&id| id > self.shared_len)
+                .filter(|&&id| id > self.shared_len && id <= last)
                 .map(|&id| id - self.shared_len),
         );
         let mut per_section: [Vec<usize>; 2] = Default::default();
-        for &id in ids {
+        for &id in ids.iter().filter(|&&id| id <= last) {
             let (si, local) = if id <= self.shared_len {
                 (0usize, id)
             } else {
@@ -1183,14 +1514,128 @@ impl Dictionary {
     /// A string literal also matches its other spelling (`"x"` ↔
     /// `"x"^^xsd:string`, one RDF 1.1 term; see [`Self::subject_id`]).
     pub fn node_of_term(&self, term: &str) -> Option<NodeId> {
+        let found = self.base_node_of_term(term);
+        match &self.overlay {
+            Some(ov) if found.is_none() => ov.node_of_term(term),
+            _ => found,
+        }
+    }
+
+    /// 64-bit unified node ID (`0..S+Su+Oo`) for `term`.
+    pub fn term_to_node_u64(&self, term: &str) -> Option<u64> {
+        let found = self.base_node_of_term_u64(term);
+        match &self.overlay {
+            Some(ov) if found.is_none() => ov.node_of_term(term).map(|n| n as u64),
+            _ => found,
+        }
+    }
+
+    /// [`node_of_term`](Self::node_of_term) in the file's own dictionary, not
+    /// the terms of local edits.
+    pub(crate) fn base_node_of_term(&self, term: &str) -> Option<NodeId> {
         // A string literal in the SPARQL order: both spellings in one search
         // of each section.
-        if self.order() == TermOrder::Sparql {
-            if let Some(alias) = crate::terms::string_literal_alias(term) {
-                return self.node_of_string(term, &alias);
+        let found =
+            if self.order() == TermOrder::Sparql && self.base_node_count_u64() <= u32::MAX as u64 {
+                match crate::terms::string_literal_alias(term) {
+                    Some(alias) => self.node_of_string(term, &alias),
+                    None => self
+                        .node_of_term_each_u64(term)
+                        .and_then(|n| u32::try_from(n).ok()),
+                }
+            } else {
+                self.node_of_term_each_u64(term)
+                    .and_then(|n| u32::try_from(n).ok())
+            };
+        // A constant that is no term of the file may be a value the file seals.
+        found.or_else(|| self.sealed_object_id(term).map(|id| self.object_node(id)))
+    }
+
+    /// The node of the literal `term` as a sealed value, when a key that was
+    /// given seals it: through the blind index, with no decryption
+    /// ([`crate::seal`]). `None` without a key, without sealed literals, or when
+    /// the file has no such value under the keys given.
+    pub fn node_of_sealed_literal(&self, term: &str) -> Option<NodeId> {
+        self.sealed_object_id(term).map(|id| self.object_node(id))
+    }
+
+    /// The literal a sealed-literal reference term `t` stands for, when a key
+    /// that was given opens it; `None` for any other term, without the key, or
+    /// when the item does not open (the failure is noted, see
+    /// [`crate::seal::take_open_error`]). A file item (a sealed base64 value) is
+    /// not expanded here.
+    pub fn expand_sealed_literal(&self, t: &str) -> Option<String> {
+        let b = self.blobs.as_ref()?;
+        if !crate::seal::is_sealed_token(t) {
+            return None;
+        }
+        b.expand_literal(t)
+    }
+
+    /// Does the file seal the literal objects of this predicate (`<iri>`)?
+    pub fn is_sealed_predicate(&self, predicate: &str) -> bool {
+        self.blobs
+            .as_ref()
+            .is_some_and(|b| b.is_sealed_predicate(predicate))
+    }
+
+    /// The object id of the sealed literal `term`, when a key that was given seals
+    /// it. The blind index only proposes: the term at that id must be a sealed
+    /// literal of that slot, and its item must decrypt to `term` itself. A hit
+    /// that fails either check is damage (noted), and no match.
+    fn sealed_object_id(&self, term: &str) -> Option<ObjectId> {
+        let b = self.blobs.as_ref()?;
+        let alias = crate::terms::string_literal_alias(term);
+        for token in std::iter::once(term).chain(alias.as_deref()) {
+            for (slot, id) in b.index_candidates(token) {
+                let at = format!("seal index: slot {slot}, object id {id}");
+                let Some(r) = self
+                    .object_term_stored(id)
+                    .and_then(|t| crate::seal::SealedRef::parse_token(&t))
+                    .filter(|r| r.slot == slot && r.is_literal())
+                else {
+                    b.note_damage(format!("{at} is not a sealed literal of that slot"));
+                    continue;
+                };
+                match b.open_literal(&r) {
+                    Some(Ok(t)) if *t == *token => return Some(id),
+                    Some(Ok(_)) => {
+                        b.note_damage(format!("{at} names another value than the one searched"))
+                    }
+                    Some(Err(e)) => b.note_damage(e),
+                    None => {}
+                }
             }
         }
-        self.node_of_term_each(term)
+        None
+    }
+
+    /// The term of object id `id` as the file stores it (a reference term stays one).
+    pub(crate) fn object_term_stored(&self, id: ObjectId) -> Option<String> {
+        if id == 0 {
+            return None;
+        }
+        if id <= self.shared_len {
+            self.sections[0].term(id)
+        } else {
+            self.sections[2].term(id - self.shared_len)
+        }
+    }
+
+    pub(crate) fn base_node_of_term_u64(&self, term: &str) -> Option<u64> {
+        let found =
+            if self.order() == TermOrder::Sparql && self.base_node_count_u64() <= u32::MAX as u64 {
+                match crate::terms::string_literal_alias(term) {
+                    Some(alias) => self.node_of_string(term, &alias).map(u64::from),
+                    None => self.node_of_term_each_u64(term),
+                }
+            } else {
+                self.node_of_term_each_u64(term)
+            };
+        found.or_else(|| {
+            self.sealed_object_id(term)
+                .map(|id| u64::from(self.object_node(id)))
+        })
     }
 
     /// [`node_of_term`](Self::node_of_term) for a string literal `term` whose
@@ -1242,17 +1687,22 @@ impl Dictionary {
         None
     }
 
+    #[cfg(test)]
+    fn node_of_term_each(&self, term: &str) -> Option<NodeId> {
+        u32::try_from(self.node_of_term_each_u64(term)?).ok()
+    }
+
     /// [`node_of_term`](Self::node_of_term), each spelling looked up on its
     /// own: the byte order, and every term that is not a string literal.
-    fn node_of_term_each(&self, term: &str) -> Option<NodeId> {
-        // Shared, subject-only, object-only: each section once (the subject and
-        // the object role both begin with the shared section).
+    fn node_of_term_each_u64(&self, term: &str) -> Option<u64> {
         let exact = |t: &str| {
-            if let Some(sid) = self.subject_id_exact(t) {
-                return Some(self.subject_node(sid));
+            if let Some(sid) = self.subject_id_exact_u64(t) {
+                return Some(self.subject_id_to_node_u64(sid));
             }
-            let oid = self.shared_len.checked_add(self.sections[2].id(t)?)?;
-            Some(self.object_node(oid))
+            let oid = self
+                .shared_len_u64
+                .checked_add(self.object_only_id_exact_u64(t)?)?;
+            Some(self.object_id_to_node_u64(oid))
         };
         exact(term).or_else(|| exact(&crate::terms::string_literal_alias(term)?))
     }
@@ -1265,10 +1715,16 @@ impl Dictionary {
     /// two sections, and a node that is `None` here (a typed literal: numbers
     /// sort by value), have to be decoded and compared as terms.
     pub fn order_slot(&self, node: NodeId) -> Option<(u8, u32)> {
-        let (si, local) = self.node_section_id(node)?;
+        let (si, local) = self.order_slot_u64(node as u64)?;
+        Some((si, u32::try_from(local).ok()?))
+    }
+
+    /// 64-bit twin of [`Self::order_slot`].
+    pub fn order_slot_u64(&self, node: u64) -> Option<(u8, u64)> {
+        let (si, local) = self.node_section_id_u64(node)?;
         self.sections[si]
             .groups()?
-            .is_exact(local)
+            .is_exact_u64(local)
             .then_some((si as u8, local))
     }
 
@@ -1285,38 +1741,122 @@ impl Dictionary {
     /// one `term` routes to). It places a decoded term among the ids of another
     /// section without decoding any of them. `None` if that chunk cannot be read.
     pub fn rank_in_section(&self, si: usize, term: &str) -> Option<u32> {
+        u32::try_from(self.rank_in_section_u64(si, term)?).ok()
+    }
+
+    /// 64-bit twin of [`Self::rank_in_section`].
+    pub fn rank_in_section_u64(&self, si: usize, term: &str) -> Option<u64> {
         let sec = self.sections.get(si)?;
-        if si == 1 && sec.has_elided() {
-            return sec.rank_via(term, &|id| self.subject_only_term(id));
+        if si < 3 && sec.has_elided() {
+            return sec.rank_via_u64(term, &|id| self.node_section_term_u64(si, id));
         }
-        sec.rank(term)
+        sec.rank_via_u64(term, &|id| sec.term_u64(id))
+    }
+
+    /// The nodes that are quoted triples whose token starts with `prefix`
+    /// (`<<<s> <p> ` for the triples about `s` and `p`), or `None` when that
+    /// cannot be said: more than `cap` of them, a chunk that cannot be read,
+    /// a dictionary with an edit overlay (its new terms are not in the
+    /// sections' order), or a prefix that is not the start of a triple token.
+    ///
+    /// Quoted triples sort by their token, bytewise, in both term orders
+    /// ([`TermOrder`]: the whole token in the byte order of `0x05` to `0x07`,
+    /// group 4 by token in the SPARQL order of `0x08`), so the triples that
+    /// share a prefix are one run of ids in each of the three node sections.
+    /// The run's ends are found like any term's rank: two chunk reads per
+    /// section, whatever the dictionary holds.
+    pub fn quoted_triples_with_prefix(&self, prefix: &str, cap: usize) -> Option<Vec<NodeId>> {
+        if self.overlay.is_some() || !prefix.starts_with("<<") {
+            return None;
+        }
+        // Tokens that start with `prefix` sort between these two: both are
+        // triple tokens, and the character after the prefix is below U+10FFFF
+        // and above NUL in every stored one.
+        let lo_probe = format!("{prefix}\u{0}>>");
+        let hi_probe = format!("{prefix}\u{10FFFF}>>");
+        let (shared, subject_only) = (self.shared_len, self.subject_only_count());
+        let mut out: Vec<NodeId> = Vec::new();
+        for (si, first_node) in [
+            (0usize, 0u32),
+            (1, shared),
+            (2, shared.checked_add(subject_only)?),
+        ] {
+            let lo = self.rank_in_section(si, &lo_probe)?;
+            let hi = self.rank_in_section(si, &hi_probe)?;
+            if hi < lo || out.len() + (hi - lo) as usize > cap {
+                return None;
+            }
+            // Section-local ids `lo + 1 ..= hi`, numbered from 1.
+            out.extend((lo..hi).map(|k| first_node + k));
+        }
+        Some(out)
     }
 
     /// [`Self::order_slot`] for a predicate id: always section 3.
     pub fn predicate_order_slot(&self, pid: PredicateId) -> Option<(u8, u32)> {
-        self.sections[3].groups()?.is_exact(pid).then_some((3, pid))
+        let (si, local) = self.predicate_order_slot_u64(pid as u64)?;
+        Some((si, u32::try_from(local).ok()?))
+    }
+
+    /// 64-bit twin of [`Self::predicate_order_slot`].
+    pub fn predicate_order_slot_u64(&self, pid: u64) -> Option<(u8, u64)> {
+        if self.overlay.is_some() && pid > self.predicate_count_u64() {
+            return None; // an edit's predicate: compared as a term
+        }
+        self.sections[3]
+            .groups()?
+            .is_exact_u64(pid)
+            .then_some((3, pid))
     }
 
     /// Subject-role ID of a node, or `None` if the node never appears as a
     /// subject (an object-only term).
     pub fn node_as_subject_id(&self, node: NodeId) -> Option<SubjectId> {
-        if node < self.shared_len.saturating_add(self.subject_only_count()) {
+        u32::try_from(self.node_as_subject_id_u64(node as u64)?).ok()
+    }
+
+    /// 64-bit subject-role ID (`1..=S+Su`) of a unified node ID, or `None` if object-only.
+    pub fn node_as_subject_id_u64(&self, node: u64) -> Option<u64> {
+        if node
+            < self
+                .shared_len_u64
+                .saturating_add(self.subject_only_count_u64())
+        {
             node.checked_add(1)
         } else {
-            None
+            let node32 = u32::try_from(node).ok()?;
+            self.overlay
+                .as_ref()?
+                .node_subject_id(self, node32)
+                .map(|s| s as u64)
         }
     }
 
     /// Object-role ID of a node, or `None` if the node never appears as an
     /// object (a subject-only term).
     pub fn node_as_object_id(&self, node: NodeId) -> Option<ObjectId> {
-        let (s, su) = (self.shared_len, self.subject_only_count());
+        u32::try_from(self.node_as_object_id_u64(node as u64)?).ok()
+    }
+
+    /// 64-bit object-role ID (`1..=S+Oo`) of a unified node ID, or `None` if subject-only.
+    pub fn node_as_object_id_u64(&self, node: u64) -> Option<u64> {
+        if let Some(ov) = &self.overlay {
+            if let Ok(node32) = u32::try_from(node) {
+                if let Some(oid) = ov.node_as_object_id(self, node32) {
+                    return Some(oid as u64);
+                }
+            }
+            if node >= self.base_node_count_u64() {
+                return None;
+            }
+        }
+        let (s, su) = (self.shared_len_u64, self.subject_only_count_u64());
         if node < s {
             Some(node + 1) // shared
-        } else if node >= s.saturating_add(su) {
+        } else if node >= s.saturating_add(su) && node < self.base_node_count_u64() {
             Some(node.checked_add(1)? - su) // object-only
         } else {
-            None // subject-only
+            None // subject-only or out of range
         }
     }
 
@@ -1330,67 +1870,223 @@ impl Dictionary {
     /// may hold the typed one. The second lookup runs only on a miss, and the
     /// two spellings sort side by side, so it reads no further chunk.
     pub fn subject_id(&self, term: &str) -> Option<SubjectId> {
-        self.subject_id_exact(term)
-            .or_else(|| self.subject_id_exact(&crate::terms::string_literal_alias(term)?))
+        u32::try_from(self.subject_id_u64(term)?).ok()
+    }
+
+    /// 64-bit twin of [`Self::subject_id`].
+    pub fn subject_id_u64(&self, term: &str) -> Option<u64> {
+        self.base_subject_id_u64(term).or_else(|| {
+            self.overlay
+                .as_ref()?
+                .subject_id(self, term)
+                .map(|s| s as u64)
+        })
     }
 
     /// Object-role ID for `term`, with the same string-literal fallback as
     /// [`Self::subject_id`].
     pub fn object_id(&self, term: &str) -> Option<ObjectId> {
-        self.object_id_exact(term)
-            .or_else(|| self.object_id_exact(&crate::terms::string_literal_alias(term)?))
+        u32::try_from(self.object_id_u64(term)?).ok()
     }
 
-    fn subject_id_exact(&self, term: &str) -> Option<SubjectId> {
-        if let Some(id) = self.sections[0].id(term) {
+    /// 64-bit twin of [`Self::object_id`].
+    pub fn object_id_u64(&self, term: &str) -> Option<u64> {
+        self.base_object_id_u64(term).or_else(|| {
+            self.overlay
+                .as_ref()?
+                .object_id(self, term)
+                .map(|o| o as u64)
+        })
+    }
+
+    /// [`predicate_id`](Self::predicate_id) in the file's own dictionary.
+    pub(crate) fn base_predicate_id(&self, term: &str) -> Option<PredicateId> {
+        self.sections[3].id(term)
+    }
+
+    /// [`subject_id`](Self::subject_id) in the file's own dictionary.
+    pub(crate) fn base_subject_id(&self, term: &str) -> Option<SubjectId> {
+        u32::try_from(self.base_subject_id_u64(term)?).ok()
+    }
+
+    pub(crate) fn base_subject_id_u64(&self, term: &str) -> Option<u64> {
+        self.subject_id_exact_u64(term)
+            .or_else(|| self.subject_id_exact_u64(&crate::terms::string_literal_alias(term)?))
+    }
+
+    /// [`object_id`](Self::object_id) in the file's own dictionary.
+    pub(crate) fn base_object_id(&self, term: &str) -> Option<ObjectId> {
+        u32::try_from(self.base_object_id_u64(term)?).ok()
+    }
+
+    pub(crate) fn base_object_id_u64(&self, term: &str) -> Option<u64> {
+        self.object_id_exact_u64(term)
+            .or_else(|| self.object_id_exact_u64(&crate::terms::string_literal_alias(term)?))
+            // a constant that is no term of the file may be a value the file seals
+            .or_else(|| self.sealed_object_id(term).map(u64::from))
+    }
+
+    fn lookup_node_section_u64(&self, si: usize, term: &str) -> Option<u64> {
+        match self.sections.get(si)?.lookup_u64(term) {
+            crate::dict::Lookup64::Found(id) => Some(id),
+            crate::dict::Lookup64::Absent => None,
+            crate::dict::Lookup64::Elided { first, last } => {
+                if let Some(tt) = &self.triple_terms {
+                    if let Some(id) = tt.lookup_in_section(self, si, term, first, last) {
+                        return Some(id);
+                    }
+                }
+                if si == 1 {
+                    let first32 = u32::try_from(first).ok()?;
+                    let last32 = u32::try_from(last).ok()?;
+                    return self
+                        .derived
+                        .as_ref()?
+                        .lookup(self, term, first32, last32)
+                        .map(|id| id as u64);
+                }
+                None
+            }
+        }
+    }
+
+    /// Exact byte-for-byte lookup of `term` in the three base node sections
+    /// (`0..base_node_count`), without string-literal alias substitution or
+    /// overlay terms.
+    pub(crate) fn exact_base_node_u64(&self, term: &str) -> Option<u64> {
+        if let Some(id) = self.lookup_node_section_u64(0, term) {
+            return Some(self.subject_id_to_node_u64(id));
+        }
+        if let Some(id) = self.lookup_node_section_u64(1, term) {
+            return Some(self.subject_id_to_node_u64(self.shared_len_u64.checked_add(id)?));
+        }
+        let id = self.lookup_node_section_u64(2, term)?;
+        Some(self.object_id_to_node_u64(self.shared_len_u64.checked_add(id)?))
+    }
+
+    fn subject_id_exact_u64(&self, term: &str) -> Option<u64> {
+        if let Some(id) = self.lookup_node_section_u64(0, term) {
             return Some(id);
         }
-        match self.sections[1].lookup(term) {
-            Lookup::Found(id) => self.shared_len.checked_add(id),
-            Lookup::Absent => None,
-            Lookup::Elided { first, last } => self
-                .derived
-                .as_ref()?
-                .lookup(self, term, first, last)
-                .and_then(|id| self.shared_len.checked_add(id)),
-        }
+        self.lookup_node_section_u64(1, term)
+            .and_then(|id| self.shared_len_u64.checked_add(id))
+    }
+
+    fn object_only_id_exact_u64(&self, term: &str) -> Option<u64> {
+        self.lookup_node_section_u64(2, term)
     }
 
     /// Object-role ID for `term`: shared `1..=S`, else object-only `S+1..`.
     pub(crate) fn object_id_exact(&self, term: &str) -> Option<ObjectId> {
-        if let Some(id) = self.sections[0].id(term) {
+        u32::try_from(self.object_id_exact_u64(term)?).ok()
+    }
+
+    pub(crate) fn object_id_exact_u64(&self, term: &str) -> Option<u64> {
+        if let Some(id) = self.lookup_node_section_u64(0, term) {
             return Some(id);
         }
-        self.sections[2]
-            .id(term)
-            .and_then(|id| self.shared_len.checked_add(id))
+        self.object_only_id_exact_u64(term)
+            .and_then(|id| self.shared_len_u64.checked_add(id))
     }
 
     /// Predicate ID for `term` (independent space).
     pub fn predicate_id(&self, term: &str) -> Option<PredicateId> {
-        self.sections[3].id(term)
+        u32::try_from(self.predicate_id_u64(term)?).ok()
+    }
+
+    /// 64-bit twin of [`Self::predicate_id`].
+    pub fn predicate_id_u64(&self, term: &str) -> Option<u64> {
+        let found = self.sections[3].id_u64(term);
+        match &self.overlay {
+            Some(ov) if found.is_none() => ov.predicate_id(term).map(|p| p as u64),
+            _ => found,
+        }
     }
 
     // --- id -> term -------------------------------------------------------
 
+    fn node_section_term_u64(&self, si: usize, local: u64) -> Option<String> {
+        if let Some(t) = self.sections.get(si)?.term_u64(local) {
+            return Some(t);
+        }
+        if !self.sections.get(si)?.id_is_elided_u64(local) {
+            return None;
+        }
+        if let Some(tt) = &self.triple_terms {
+            if let Some(t) = tt.term_in_section(self, si, local) {
+                return Some(t);
+            }
+        }
+        if si == 1 {
+            if let Some(d) = &self.derived {
+                return u32::try_from(local).ok().and_then(|l| d.term(self, l));
+            }
+        }
+        None
+    }
+
     pub fn subject_term(&self, id: SubjectId) -> Option<String> {
-        if id <= self.shared_len {
-            self.sections[0].term(id)
+        self.subject_term_u64(id as u64)
+    }
+
+    /// 64-bit twin of [`Self::subject_term`].
+    pub fn subject_term_u64(&self, id: u64) -> Option<String> {
+        if let Some(ov) = &self.overlay {
+            if id
+                > self
+                    .shared_len_u64
+                    .saturating_add(self.subject_only_count_u64())
+            {
+                return u32::try_from(id.saturating_sub(1))
+                    .ok()
+                    .and_then(|n| ov.node_term(self, n));
+            }
+        }
+        if id <= self.shared_len_u64 {
+            self.node_section_term_u64(0, id)
         } else {
-            self.subject_only_term(id - self.shared_len)
+            self.node_section_term_u64(1, id - self.shared_len_u64)
         }
     }
 
     pub fn object_term(&self, id: ObjectId) -> Option<String> {
-        if id <= self.shared_len {
-            self.sections[0].term(id)
-        } else {
-            self.sections[2].term(id - self.shared_len)
+        self.object_term_u64(id as u64)
+    }
+
+    /// 64-bit twin of [`Self::object_term`].
+    pub fn object_term_u64(&self, id: u64) -> Option<String> {
+        if let Some(ov) = &self.overlay {
+            if let Ok(id32) = u32::try_from(id) {
+                if let Some(node) = ov.object_node(id32) {
+                    return self.node_term(node);
+                }
+            }
         }
+        let t = if id <= self.shared_len_u64 {
+            self.node_section_term_u64(0, id)
+        } else {
+            self.node_section_term_u64(2, id - self.shared_len_u64)
+        };
+        if self.blobs.is_some() {
+            return t.map(|t| self.expand_blob(t));
+        }
+        t
     }
 
     pub fn predicate_term(&self, id: PredicateId) -> Option<String> {
-        self.sections[3].term(id)
+        self.predicate_term_u64(id as u64)
+    }
+
+    /// 64-bit twin of [`Self::predicate_term`].
+    pub fn predicate_term_u64(&self, id: u64) -> Option<String> {
+        if let Some(ov) = &self.overlay {
+            if id > self.predicate_count_u64() {
+                return u32::try_from(id)
+                    .ok()
+                    .and_then(|p| ov.predicate_term(self, p));
+            }
+        }
+        self.sections[3].term_u64(id)
     }
 
     /// Encode a `(s, p, o)` term triple to its `(subject_id, predicate_id,
@@ -1440,6 +2136,30 @@ impl Dictionary {
         }
         w.out.clear();
         w.out.resize(ids.len() * 3, None);
+        if self.overlay.is_some() {
+            // A window holding a local edit's term: decode each id on its own
+            // (the routing below knows only the file's sections).
+            let (subjects, objects, preds) = (
+                self.shared_len.saturating_add(self.subject_only_count()),
+                self.shared_len.saturating_add(self.object_only_count()),
+                self.predicate_count(),
+            );
+            if ids
+                .iter()
+                .any(|&(s, p, o)| s > subjects || p > preds || o > objects)
+            {
+                for &(s, p, o) in ids {
+                    if let (Some(s), Some(p), Some(o)) = (
+                        self.subject_term(s),
+                        self.predicate_term(p),
+                        self.object_term(o),
+                    ) {
+                        emit(&s, &p, &o);
+                    }
+                }
+                return;
+            }
+        }
         for (i, &(s, p, o)) in ids.iter().enumerate() {
             // Subject role: shared (section 0) if `id <= S`, else subject-only
             // (section 1) with the shared block subtracted — the exact routing
@@ -1462,7 +2182,9 @@ impl Dictionary {
         for si in 0..4 {
             self.sections[si].resolve_into(&mut w.jobs[si], &mut w.out);
         }
-        self.fill_derived(&w.jobs[1], &mut w.out);
+        for si in 0..3 {
+            self.fill_elided_section(si, &w.jobs[si], &mut w.out);
+        }
         for i in 0..ids.len() {
             if let (Some(s), Some(p), Some(o)) =
                 (&w.out[i * 3], &w.out[i * 3 + 1], &w.out[i * 3 + 2])

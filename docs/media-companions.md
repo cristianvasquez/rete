@@ -28,7 +28,9 @@ URL pattern → renderer (the detector functions, in `autoCell`'s order):
 
 | value looks like | detector | renders as |
 | --- | --- | --- |
-| Wikimedia Commons `Special:FilePath/…`, a `coeli` portraitMedia/IIIF-Image path, or `.jpg .jpeg .png .gif .svg .webp` | `looksImageUrl` → `imageCell` | clickable thumbnail (Commons gets `?width=200`) |
+| Wikimedia Commons `Special:FilePath/…`, a `coeli` portraitMedia/IIIF-Image path, or `.jpg .jpeg .png .gif .svg .webp .avif .jxl` | `looksImageUrl` → `imageCell` | clickable thumbnail (Commons gets `?width=200`) |
+| a literal `data:image/…;base64,…` (PNG, JPEG, GIF, WebP, AVIF or JPEG XL), e.g. `CONCAT("data:image/webp;base64,", STR(?d))` over an `xsd:base64Binary` value | `looksDataImage` → `imageCell` | the picture itself, with no second request |
+| a literal `off=…&len=…&type=…`, what `fn:blobRef(?d)` answers for a file stored in the `.rete` (`rete build --blobs`) | `looksBlobRef` → `blobRefCell` | a box with the file's type and size. When it comes into view, one range request reads exactly the file's bytes from the graph the query ran on, and the cell becomes the one for its type: photo, 3D model, audio, video or PDF |
 | `…/manifest(.json)` or `…/iiif/…` | `looksIiifUrl` → `iiifCell` | placeholder, then async-fetch the manifest and swap in a paged thumbnail; click → lightbox (enlarged page + paging + manifest metadata). Supports IIIF Presentation v2 and v3 |
 | `.glb .gltf .ply .splat .ksplat` | `looksMeshUrl` → `mesh3dCell` | inline `<model-viewer>` (drag-rotate, auto-spin, ⛶ lightbox with lighting/exposure/shadow controls and a real-world scale bar). The web component lazy-loads from the jsDelivr CDN on first appearance; each viewer lazy-loads its own mesh (`loading="lazy"`) so a 60-row table doesn't fetch 60 meshes at once |
 | INSCRIBE (`inscribercproject.com`), PAITO (`paitoproject.it`), `sketchfab.com/(3d-models|models)/…`, `.nxz` (Nexus), or `/3dhop` | `looks3dViewerUrl` → `viewer3dCell` | a `🧊 3D ↗` launch link (these are HTML viewer pages / usually all-rights-reserved, not embeddable meshes) |
@@ -40,6 +42,20 @@ URL pattern → renderer (the detector functions, in `autoCell`'s order):
 
 Notes:
 
+- **JPEG XL** goes to the browser like any picture. Safari decodes it; Chrome and
+  Firefox do not. When the browser fails on one, the page loads
+  [jxl-oxide](https://github.com/tirr-c/jxl-oxide) 0.12.6 (Rust compiled to
+  wasm, 1.8 MB, MIT OR Apache-2.0), once per page. The build is our own,
+  `web/jxl-rgba` (`scripts/build_jxl_rgba.sh`): jxl-oxide's npm release hands
+  back only a PNG, while ours gives the pixels, converted to sRGB (an ICC
+  profile too, with jxl-oxide's moxcms). It ships with the playground in
+  `docs/vendor/rete-jxl-rgba-0.1.0/`, with the licence of every crate in it,
+  and the page refuses it unless both files' SHA-256 match `SOURCE.txt`. It
+  decodes in a worker, then shows a WebP copy of at most 2048 px on the long
+  side. A 15-megapixel museum photo (2.7 MB) takes about 0.7 s in Chromium and
+  3.6 s in Firefox (the npm build, by way of its PNG: 3.6 s and 11.6 s). The
+  cell says "decoding JPEG XL…" meanwhile. The caption keeps the real size and
+  adds `jxl-oxide`. Pages with no JPEG XL never load the decoder.
 - Each media cell gets a **caption** (`hydrateMediaMeta`): `format ·
   dimensions/duration/real-size · file size`. The file size comes from a
   best-effort `HEAD` request; dimensions/duration/3D real-size come from the
@@ -108,9 +124,25 @@ by the existing datasets.
 | streamable 3D | `prop:mesh` | a hosted `.glb` URL |
 | turntable spin | `prop:spinVideo` / `prop:spinGif` | a hosted `…-spin/<id>.{webm,gif}` URL |
 
+A file can also live **inside** the `.rete`, so no host has to stay up: store
+its bytes as an `xsd:base64Binary` literal next to its MIME type, and let the
+query build a `data:` URI with `CONCAT("data:", ?format, ";base64,", STR(?bytes))`.
+The playground renders `data:image/{png,jpeg,gif,webp,avif};base64,…` as a photo
+and `data:model/gltf-binary;base64,…` as a 3D model. It decodes each value once
+into a `blob:` URL, so a full-size photo costs one copy in memory, not one per
+attribute. A query reads only the files of the rows it returns, so keep
+`LIMIT` small on a column of large files. Leave these predicates out of the
+full-text index (`--text-index-exclude`): the tokenizer would cut every file
+into thousands of junk words. WikiArt (`wa:imageData`) and bioexplora
+(`prop:imageData`, `prop:meshData`) are built this way.
+
+Built with `--blobs`, those files are stored raw ([Files in a .rete](stored-files.md)), and a query can
+ask for `fn:blobRef(?bytes)` instead of the bytes: the answer carries a few bytes per row, and the
+playground reads each file by range when its cell comes into view. bioexplora's examples do this.
+
 `data/scripts/standalone/bioexplora_to_nt.py` and `data/scripts/standalone/smithsonian3d_to_nt.py` are the worked
-examples (specimens → `prop:image` + `geo:asWKT`; 3D models → `prop:mesh` +
-`prop:spinVideo`/`prop:spinGif`). Those dataset pipelines, and the `Dockerfile.gltf` /
+examples (specimens → `prop:image` + `geo:asWKT`, the photo inside the file;
+3D models → `prop:mesh` + `prop:spinVideo`/`prop:spinGif`). Those dataset pipelines, and the `Dockerfile.gltf` /
 `Dockerfile.blender` images below, live (in the private `caviri/rete-datasets` repository, which a rete checkout clones at `data/scripts/`).
 
 ## SQL companions (the Explore tab)

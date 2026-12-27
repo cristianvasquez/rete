@@ -19,10 +19,12 @@
 
 use std::sync::Arc;
 
+use super::mathfn;
+use super::num::{self, NumErr, Number};
 use super::value;
 use super::*;
 use crate::index::GraphIndex;
-use crate::row::{Ctx, Row};
+use crate::row::{Ctx, Row, Val};
 
 impl FExpr {
     /// Evaluate to a value string against a row (variables resolve, errors
@@ -38,23 +40,23 @@ impl FExpr {
                 // Both operands as numbers, without their text: the usual
                 // case, and three quarters of the time `?a * (1 - ?b)` took.
                 if let (Some(a), Some(c)) = (l.number(ctx, b), r.number(ctx, b)) {
-                    if let Some(v) = arith(*op, a, c) {
-                        return Some(Arc::from(fmt_num_typed(v)));
+                    if let Ok(v) = arith(*op, a, c) {
+                        return Some(Arc::from(v.term()));
                     }
                 }
                 let (a, _) = arith_operand(*op, 1, l, ctx, b)?;
                 let (c, ct) = arith_operand(*op, 2, r, ctx, b)?;
-                let v = match op {
-                    ArithOp::Add => a + c,
-                    ArithOp::Sub => a - c,
-                    ArithOp::Mul => a * c,
-                    ArithOp::Div if c == 0.0 => {
+                match arith(*op, a, c) {
+                    Ok(v) => Some(Arc::from(v.term())),
+                    Err(NumErr::DivZero) => {
                         diag::div_by_zero(&ct);
-                        return None;
+                        None
                     }
-                    ArithOp::Div => a / c,
-                };
-                Some(Arc::from(fmt_num_typed(v)))
+                    Err(NumErr::Overflow) => {
+                        diag::overflow(diag::Site::arith(*op));
+                        None
+                    }
+                }
             }
             // A boolean built-in (isIRI, CONTAINS, REGEX, …) in value position
             // (BIND, a projected expression, a COALESCE or IF argument) is an
@@ -62,6 +64,16 @@ impl FExpr {
             // through to `func_value`, which has no value for it: unbound.
             FExpr::Func(f, args) if is_boolean_builtin(*f) => {
                 func_bool(*f, args, ctx, b).map(|v| Arc::from(bool_literal(v)))
+            }
+            FExpr::Func(
+                Builtin::Subject
+                | Builtin::Predicate
+                | Builtin::Object
+                | Builtin::TripleTerm
+                | Builtin::QuotedToken,
+                _,
+            ) if ctx.rete.dictionary().triple_terms().is_some() => {
+                self.val(ctx, b).and_then(|v| ctx.resolver.str_of(&v))
             }
             FExpr::Func(f, args) => func_value(*f, args, ctx, b),
             // COALESCE: the first argument that evaluates without error.
@@ -88,49 +100,123 @@ impl FExpr {
 
     /// The number this expression is, when it is a bound numeric variable, a
     /// numeric constant, or arithmetic on those: exactly the number
-    /// [`Self::value`] would write out and an operator would read back, so a
-    /// nested operation is rounded as its literal would be
-    /// ([`fmt_num_typed`]). `None` for everything else, an error included:
-    /// the caller then evaluates through [`Self::value`], which also reports
-    /// why.
-    fn number(&self, ctx: &Ctx, b: &Row) -> Option<f64> {
+    /// [`Self::value`] would write out and an operator would read back (the
+    /// canonical forms round-trip). `None` for everything else, an error
+    /// included: the caller then evaluates through [`Self::value`], which
+    /// also reports why.
+    fn number(&self, ctx: &Ctx, b: &Row) -> Option<Number> {
         match self {
             FExpr::Var(v) => {
                 let slot = ctx.slots.slot(v)?;
                 ctx.resolver.num(b[slot].as_ref()?)
             }
             FExpr::Const(c) => arith_number(c),
-            FExpr::Arith(op, l, r) => {
-                let v = arith(*op, l.number(ctx, b)?, r.number(ctx, b)?)?;
-                if v.fract() == 0.0 {
-                    // Written as an xsd:integer.
-                    Some((v as i64) as f64)
-                } else if v.is_finite() {
-                    Some(crate::sparql::round15(v))
-                } else {
-                    None
-                }
-            }
+            FExpr::Arith(op, l, r) => arith(*op, l.number(ctx, b)?, r.number(ctx, b)?).ok(),
             _ => None,
         }
     }
 
-    /// Evaluate in value position — a BIND, a projected expression, an
-    /// aggregate's argument, a GROUP BY or ORDER BY key — with the active graph
-    /// at hand. Each EXISTS in the expression is decided for this row first
-    /// ([`Self::decide_exists`]); then it evaluates as [`Self::value`] does.
-    /// `value` alone has no graph, and used to answer every EXISTS `false`, so
-    /// `BIND(IF(NOT EXISTS { … }, …))` took the same branch on every row.
-    pub(super) fn value_in(
+    /// Evaluate directly in canonical [`Val`] space (`Val::Id` whenever the
+    /// resulting term lives in the dictionary, `Val::Str` otherwise), avoiding
+    /// string decoding and `<<s p o>>` formatting when `P_TRIPLE_TERMS` is
+    /// present on `ctx.rete`.
+    pub(super) fn val(&self, ctx: &Ctx, b: &Row) -> Option<Val> {
+        match self {
+            FExpr::Var(v) => {
+                let slot = ctx.slots.slot(v)?;
+                b[slot].clone()
+            }
+            FExpr::Const(c) => Some(ctx.resolver.canon_term(c)),
+            FExpr::Coalesce(args) => args.iter().find_map(|e| e.val(ctx, b)),
+            FExpr::If(c, t, e) => match c.ebv3(ctx, b)? {
+                true => t.val(ctx, b),
+                false => e.val(ctx, b),
+            },
+            FExpr::Func(f @ (Builtin::Subject | Builtin::Predicate | Builtin::Object), args) => {
+                if let Some(tt) = ctx.rete.dictionary().triple_terms() {
+                    let arg = args.first()?.val(ctx, b)?;
+                    let dict = ctx.rete.dictionary();
+                    let fast = match *f {
+                        Builtin::Subject => tt.eval_subject(&ctx.resolver, dict, &arg),
+                        Builtin::Predicate => tt.eval_predicate(&ctx.resolver, dict, &arg),
+                        _ => tt.eval_object(&ctx.resolver, dict, &arg),
+                    };
+                    if let Some(res) = fast {
+                        return res;
+                    }
+                    let s = ctx.resolver.str_of(&arg)?;
+                    let (sub, pred, obj) = crate::ingest::quoted_triple_parts(&s)?;
+                    let part = match *f {
+                        Builtin::Subject => sub,
+                        Builtin::Predicate => pred,
+                        _ => obj,
+                    };
+                    return Some(ctx.resolver.canon_term(&part));
+                }
+                self.value(ctx, b).map(|s| ctx.resolver.canon_term(&s))
+            }
+            FExpr::Func(f @ (Builtin::TripleTerm | Builtin::QuotedToken), args) => {
+                if let Some(tt) = ctx.rete.dictionary().triple_terms() {
+                    let sub = args.first()?.val(ctx, b)?;
+                    let pred = args.get(1)?.val(ctx, b)?;
+                    let obj = args.get(2)?.val(ctx, b)?;
+                    let checked = *f == Builtin::TripleTerm;
+                    match tt.eval_construct(
+                        &ctx.resolver,
+                        ctx.rete.dictionary(),
+                        &sub,
+                        &pred,
+                        &obj,
+                        checked,
+                    ) {
+                        Some(Ok(v)) => return Some(v),
+                        Some(Err(())) => {
+                            let sub_s = ctx.resolver.str_of(&sub)?;
+                            let pred_s = ctx.resolver.str_of(&pred)?;
+                            if sub_s.starts_with('"') || crate::terms::is_quoted_triple(&sub_s) {
+                                diag::bad_arg(*f, 1, &sub_s);
+                            } else if !is_iri(&pred_s) || crate::terms::is_quoted_triple(&pred_s) {
+                                diag::bad_arg(*f, 2, &pred_s);
+                            }
+                            return None;
+                        }
+                        None => {
+                            let sub_s = ctx.resolver.str_of(&sub)?;
+                            let pred_s = ctx.resolver.str_of(&pred)?;
+                            let obj_s = ctx.resolver.str_of(&obj)?;
+                            if checked {
+                                if sub_s.starts_with('"') || crate::terms::is_quoted_triple(&sub_s)
+                                {
+                                    diag::bad_arg(*f, 1, &sub_s);
+                                    return None;
+                                }
+                                if !is_iri(&pred_s) || crate::terms::is_quoted_triple(&pred_s) {
+                                    diag::bad_arg(*f, 2, &pred_s);
+                                    return None;
+                                }
+                            }
+                            let tok = format!("<<{sub_s} {pred_s} {obj_s}>>");
+                            return Some(ctx.resolver.canon_term(&tok));
+                        }
+                    }
+                }
+                self.value(ctx, b).map(|s| ctx.resolver.canon_term(&s))
+            }
+            _ => self.value(ctx, b).map(|s| ctx.resolver.canon_term(&s)),
+        }
+    }
+
+    /// Graph-aware [`Self::val`] (decides `EXISTS` first, like [`Self::value_in`]).
+    pub(super) fn val_in(
         &self,
         ctx: &Ctx,
         index: &GraphIndex,
         b: &Row,
         cache: &mut ExistsCache,
-    ) -> Option<Arc<str>> {
+    ) -> Option<Val> {
         match self.decide_exists(ctx, index, b, cache) {
-            Some(decided) => decided.value(ctx, b),
-            None => self.value(ctx, b),
+            Some(decided) => decided.val(ctx, b),
+            None => self.val(ctx, b),
         }
     }
 
@@ -204,6 +290,25 @@ impl FExpr {
             // no operator for the pair (a string and a number under `<`, two
             // different literals of an unknown datatype under `=`, …).
             FExpr::Compare(op, l, r) => {
+                if let Some(res) = try_compare_typed(*op, l, r, ctx, b) {
+                    return res;
+                }
+                if matches!(op, Op::Eq | Op::Ne) {
+                    let Some(va) = l.val(ctx, b) else {
+                        missing_operand(diag::Site::compare(*op), 1, l);
+                        return None;
+                    };
+                    let Some(vc) = r.val(ctx, b) else {
+                        missing_operand(diag::Site::compare(*op), 2, r);
+                        return None;
+                    };
+                    if is_exact_non_literal_id(ctx, &va) || is_exact_non_literal_id(ctx, &vc) {
+                        return Some(if *op == Op::Eq { va == vc } else { va != vc });
+                    }
+                    let a = ctx.resolver.str_of(&va)?;
+                    let c = ctx.resolver.str_of(&vc)?;
+                    return compare_terms(diag::Site::compare(*op), *op, &a, &c);
+                }
                 let Some(a) = l.value(ctx, b) else {
                     missing_operand(diag::Site::compare(*op), 1, l);
                     return None;
@@ -215,16 +320,36 @@ impl FExpr {
                 compare_terms(diag::Site::compare(*op), *op, &a, &c)
             }
             FExpr::In(e, list) => {
-                let Some(lhs) = e.value(ctx, b) else {
+                let Some(lhs_val) = e.val(ctx, b) else {
                     missing_operand(diag::Site::Op("IN"), 1, e);
                     return None;
                 };
+                if is_exact_non_literal_id(ctx, &lhs_val) {
+                    let mut errored = false;
+                    for x in list {
+                        match x.val(ctx, b) {
+                            Some(mv) if mv == lhs_val => return Some(true),
+                            Some(_) => {}
+                            None => errored = true,
+                        }
+                    }
+                    return (!errored).then_some(false);
+                }
+                let lhs = ctx.resolver.str_of(&lhs_val)?;
                 in_list(&lhs, list, ctx, b)
             }
             // sameTerm is strict term identity — no numeric/lexical coercion.
             FExpr::SameTerm(l, r) => {
-                let a = l.value(ctx, b)?;
-                let c = r.value(ctx, b)?;
+                let va = l.val(ctx, b)?;
+                let vc = r.val(ctx, b)?;
+                if va == vc {
+                    return Some(true);
+                }
+                if is_exact_non_literal_id(ctx, &va) || is_exact_non_literal_id(ctx, &vc) {
+                    return Some(false);
+                }
+                let a = ctx.resolver.str_of(&va)?;
+                let c = ctx.resolver.str_of(&vc)?;
                 Some(a == c)
             }
             FExpr::If(c, t, e) => match c.ebv3(ctx, b)? {
@@ -287,8 +412,14 @@ impl FExpr {
                         probe: None,
                         cell: None,
                         corr,
+                        by_row: super::correlated::Correlated::new(ctx, plan),
                     }
                 });
+                // An expression of the group reads this row: the solutions of
+                // the group evaluated alone are not the ones it has here.
+                if let Some(c) = entry.by_row.as_mut().filter(|c| c.reads(b)) {
+                    return Some(c.exists(ctx, index, plan, b));
+                }
                 if let Some(c) = entry.corr.as_ref().filter(|c| c.shares(b)) {
                     return Some(c.probe(ctx, index, b));
                 }
@@ -434,6 +565,219 @@ fn compare_terms(site: diag::Site, op: Op, a: &str, b: &str) -> Option<bool> {
     r
 }
 
+struct FastOperand {
+    tagged_id: Option<i64>,
+    class: value::Class,
+}
+
+fn number_to_class(n: Number) -> value::Class {
+    value::Class::Num(match n {
+        Number::Int(m) => value::Num::from_int(m),
+        Number::Dec(m, s) => {
+            if s <= 38 {
+                value::Num::from_decimal(m, s as u8)
+            } else {
+                value::Num::from_float64(n.to_f64())
+            }
+        }
+        Number::Float(v) => value::Num::from_float32(v),
+        Number::Double(v) => value::Num::from_float64(v),
+    })
+}
+
+fn fast_operand(expr: &FExpr, ctx: &Ctx, b: &Row) -> Option<FastOperand> {
+    let tv = ctx.rete.typed_values()?;
+    match expr {
+        FExpr::Var(v) => {
+            let slot = ctx.slots.slot(v)?;
+            let val = b[slot].as_ref()?;
+            match val {
+                crate::row::Val::Id(id) => {
+                    if *id < 0 {
+                        return Some(FastOperand {
+                            tagged_id: Some(*id),
+                            class: value::Class::Iri,
+                        });
+                    }
+                    let nid = u32::try_from(*id).ok()?;
+                    let (grp, si, local) = tv.node_group(nid)?;
+                    let class = match grp {
+                        crate::term_order::G_BLANK => value::Class::Blank,
+                        crate::term_order::G_IRI => value::Class::Iri,
+                        crate::term_order::G_TRIPLE => value::Class::Triple,
+                        crate::term_order::G_TYPED => {
+                            let entry = tv.lookup_section_local(si as usize, local).ok()??;
+                            entry.to_class(tv.datatypes())?
+                        }
+                        // G_TEXT needs lexical string bytes or `diag::string_vs_number`.
+                        _ => return None,
+                    };
+                    Some(FastOperand {
+                        tagged_id: Some(*id),
+                        class,
+                    })
+                }
+                crate::row::Val::Str(s) => {
+                    let c = value::classify(s);
+                    matches!(
+                        c,
+                        value::Class::Num(_) | value::Class::Bool(_) | value::Class::Time(_)
+                    )
+                    .then_some(FastOperand {
+                        tagged_id: None,
+                        class: c,
+                    })
+                }
+            }
+        }
+        FExpr::Const(c) => {
+            let cl = value::classify(c);
+            matches!(
+                cl,
+                value::Class::Num(_) | value::Class::Bool(_) | value::Class::Time(_)
+            )
+            .then_some(FastOperand {
+                tagged_id: None,
+                class: cl,
+            })
+        }
+        FExpr::Arith(..) => expr.number(ctx, b).map(|n| FastOperand {
+            tagged_id: None,
+            class: number_to_class(n),
+        }),
+        _ => None,
+    }
+}
+
+#[inline]
+fn cmp_ord_op(op: Op, ord: std::cmp::Ordering) -> bool {
+    use std::cmp::Ordering;
+    match op {
+        Op::Eq => ord == Ordering::Equal,
+        Op::Ne => ord != Ordering::Equal,
+        Op::Lt => ord == Ordering::Less,
+        Op::Le => ord != Ordering::Greater,
+        Op::Gt => ord == Ordering::Greater,
+        Op::Ge => ord != Ordering::Less,
+    }
+}
+
+/// Fast binary comparison using `P_VALUES` 8 KiB physical value pages without
+/// touching `DICT_DATA`. Returns `None` whenever string decoding is needed
+/// (`Opaque`, `G_TEXT`, unbound operand, or a type-error pair that `diag`
+/// records a string sample for).
+fn try_compare_typed(op: Op, l: &FExpr, r: &FExpr, ctx: &Ctx, b: &Row) -> Option<Option<bool>> {
+    let fa = fast_operand(l, ctx, b)?;
+    let fb = fast_operand(r, ctx, b)?;
+    if fa.tagged_id.is_some() && fa.tagged_id == fb.tagged_id && matches!(op, Op::Eq | Op::Ne) {
+        let is_nan = matches!(fa.class, value::Class::Num(n) if n.to_f64().is_nan());
+        let eq = !is_nan;
+        return Some(Some(if op == Op::Eq { eq } else { !eq }));
+    }
+    match (&fa.class, &fb.class) {
+        (value::Class::Num(na), value::Class::Num(nb)) => match op {
+            Op::Eq => Some(Some(na.cmp(nb) == Some(std::cmp::Ordering::Equal))),
+            Op::Ne => Some(Some(na.cmp(nb) != Some(std::cmp::Ordering::Equal))),
+            Op::Lt | Op::Le | Op::Gt | Op::Ge => {
+                Some(Some(na.cmp(nb).is_some_and(|ord| cmp_ord_op(op, ord))))
+            }
+        },
+        (value::Class::Bool(ba), value::Class::Bool(bb)) => Some(Some(cmp_ord_op(op, ba.cmp(bb)))),
+        (value::Class::Time(ta), value::Class::Time(tb)) => match op {
+            Op::Eq => ta.equals(tb).map(Some),
+            Op::Ne => ta.equals(tb).map(|e| Some(!e)),
+            Op::Lt | Op::Le | Op::Gt | Op::Ge => {
+                ta.partial_cmp(tb).map(|ord| Some(cmp_ord_op(op, ord)))
+            }
+        },
+        // Cross-family RDFterm-equal (`=` / `!=`) where at least one side is a
+        // known value type (Num / Bool / Time) and neither is `Other`/`Str`:
+        // always unequal in SPARQL §17.4.1.7, never a type error or warning.
+        (a, c)
+            if matches!(op, Op::Eq | Op::Ne)
+                && (matches!(
+                    a,
+                    value::Class::Num(_) | value::Class::Bool(_) | value::Class::Time(_)
+                ) || matches!(
+                    c,
+                    value::Class::Num(_) | value::Class::Bool(_) | value::Class::Time(_)
+                )) =>
+        {
+            Some(Some(op == Op::Ne))
+        }
+        _ => None,
+    }
+}
+
+/// Compare two `Num`/`Bool`/`Time` classes in SPARQL `ORDER BY` total order
+/// (matching [`value::order_cmp`] without string tokens).
+pub(super) fn cmp_typed_classes(ca: &value::Class, cb: &value::Class) -> std::cmp::Ordering {
+    let rank = |c: &value::Class| match c {
+        value::Class::Blank => 0u8,
+        value::Class::Iri => 1,
+        value::Class::Str | value::Class::Lang | value::Class::Other => 2,
+        value::Class::Num(_) => 3,
+        value::Class::Bool(_) => 4,
+        value::Class::Time(_) => 5,
+        value::Class::Dur(_) => 6,
+        value::Class::Triple => 7,
+    };
+    rank(ca).cmp(&rank(cb)).then_with(|| match (ca, cb) {
+        (value::Class::Num(x), value::Class::Num(y)) => x.order(y),
+        (value::Class::Bool(x), value::Class::Bool(y)) => x.cmp(y),
+        (value::Class::Time(x), value::Class::Time(y)) => x.order(y),
+        _ => std::cmp::Ordering::Equal,
+    })
+}
+
+/// O(1) RDF term-kind classification (`0 = Blank, 1 = Iri, 2 = Literal, 3 = Triple`)
+/// for a base dictionary [`Val::Id`] on a SPARQL-ordered (`0x08`+) dictionary,
+/// without decoding its string! Returns `None` for byte-ordered files, overlay
+/// edit IDs, or `Val::Str`.
+#[inline]
+fn fast_id_term_kind(ctx: &Ctx, v: &Val) -> Option<u8> {
+    let dict = ctx.rete.dictionary();
+    if dict.order() != crate::term_order::TermOrder::Sparql {
+        return None;
+    }
+    match *v {
+        Val::Id(id) if id < 0 => {
+            let pid = (-id - 1) as u64;
+            if pid == 0 || pid > dict.predicate_count_u64() {
+                return None;
+            }
+            Some(1) // predicate-only IRI
+        }
+        Val::Id(id) => {
+            let node = id as u64;
+            let (si, local) = dict.node_section_id_u64(node)?;
+            let g = dict.section_groups(si)?;
+            let blank_end = g.0[crate::term_order::G_BLANK as usize];
+            if local <= blank_end {
+                return Some(0);
+            }
+            let iri_end = blank_end + g.0[crate::term_order::G_IRI as usize];
+            if local <= iri_end {
+                return Some(1);
+            }
+            if local <= g.lit_end_u64() {
+                return Some(2);
+            }
+            Some(3)
+        }
+        Val::Str(_) => None,
+    }
+}
+
+/// Whether `v` is a canonical base dictionary `Val::Id` proven in O(1) via
+/// `GroupCounts` to be a non-literal (`Blank`, `Iri`, or `Triple`). Such a term
+/// has one unique canonical `Val::Id` across the entire query and compares purely
+/// by term identity under `=`, `!=`, `IN`, and `sameTerm`.
+#[inline]
+fn is_exact_non_literal_id(ctx: &Ctx, v: &Val) -> bool {
+    matches!(fast_id_term_kind(ctx, v), Some(0 | 1 | 3))
+}
+
 /// The builtins [`func_bool`] evaluates — the ones whose result *is* a
 /// boolean. Every other builtin used as a condition takes the effective boolean
 /// value of the term it returns.
@@ -445,6 +789,8 @@ fn is_boolean_builtin(f: Builtin) -> bool {
             | Builtin::IsLiteral
             | Builtin::IsNumeric
             | Builtin::IsTriple
+            | Builtin::HasLang
+            | Builtin::HasLangDir
             | Builtin::Contains
             | Builtin::StrStarts
             | Builtin::StrEnds
@@ -464,7 +810,17 @@ fn is_boolean_builtin(f: Builtin) -> bool {
 /// Evaluate a value-returning built-in (string/numeric); `None` for predicates.
 fn func_value(f: Builtin, args: &[FExpr], ctx: &Ctx, b: &Row) -> Option<Arc<str>> {
     let a0 = || args.first().and_then(|e| e.value(ctx, b));
-    let num = |x: f64| -> Option<Arc<str>> { Some(Arc::from(fmt_num_typed(x))) };
+    let int = |x: i128| -> Option<Arc<str>> { Some(Arc::from(num::int_term(x))) };
+    // A numeric built-in's result: a value, or an overflow to report.
+    let numv = |r: Result<Number, NumErr>| -> Option<Arc<str>> {
+        match r {
+            Ok(n) => Some(Arc::from(n.term())),
+            Err(_) => {
+                diag::overflow(f);
+                None
+            }
+        }
+    };
     // Unescaped lexical value of a term token (the text the SPARQL string
     // functions operate on); `make_literal` re-escapes when building results.
     let lex = |t: &str| crate::terms::lexical(t).into_owned();
@@ -488,9 +844,27 @@ fn func_value(f: Builtin, args: &[FExpr], ctx: &Ctx, b: &Row) -> Option<Arc<str>
     // others take a numeric; a string is a type error, whatever its text).
     let n0 = || {
         let a = arg(0)?;
-        let n = value::numeric(&a);
+        let n = value::number(&a);
         if n.is_none() {
-            diag::not_a_number(f, 1, &a);
+            // A valid number an `i128` cannot hold is not a type error.
+            if value::numeric(&a).is_some() {
+                diag::overflow(f);
+            } else {
+                diag::not_a_number(f, 1, &a);
+            }
+        }
+        n
+    };
+    // Argument `i` as a number, reporting why it is not one.
+    let n_arg = |i: usize| {
+        let a = arg(i)?;
+        let n = value::number(&a);
+        if n.is_none() {
+            if value::numeric(&a).is_some() {
+                diag::overflow(f);
+            } else {
+                diag::not_a_number(f, i + 1, &a);
+            }
         }
         n
     };
@@ -513,6 +887,10 @@ fn func_value(f: Builtin, args: &[FExpr], ctx: &Ctx, b: &Row) -> Option<Arc<str>
                 diag::bad_arg(f, 1, &a);
                 return None;
             }
+            // A stored file's lexical form is its base64, as in the input.
+            if crate::blob::is_ref_token(&a) {
+                return s(lex(&ctx.rete.dictionary().expand_blob(a.to_string())));
+            }
             s(lex(&a))
         }
         // RDF-star accessors return the component TERM (an IRI/literal/quoted
@@ -528,10 +906,24 @@ fn func_value(f: Builtin, args: &[FExpr], ctx: &Ctx, b: &Row) -> Option<Arc<str>
         Builtin::Object => {
             crate::ingest::quoted_triple_parts(&a0()?).map(|(_, _, x)| Arc::from(x.as_str()))
         }
-        Builtin::TripleTerm => {
+        // TRIPLE(s, p, o) is an error unless the subject is an IRI or blank node
+        // and the predicate an IRI (SPARQL 1.2). The internal `QuotedToken`
+        // skips the check; its arguments come from triples that exist, RDF-star
+        // ones with a quoted subject included.
+        Builtin::TripleTerm | Builtin::QuotedToken => {
             let sub = a0()?;
             let pred = args.get(1).and_then(|e| e.value(ctx, b))?;
             let obj = args.get(2).and_then(|e| e.value(ctx, b))?;
+            if f == Builtin::TripleTerm {
+                if sub.starts_with('"') || crate::terms::is_quoted_triple(&sub) {
+                    diag::bad_arg(f, 1, &sub);
+                    return None;
+                }
+                if !is_iri(&pred) || crate::terms::is_quoted_triple(&pred) {
+                    diag::bad_arg(f, 2, &pred);
+                    return None;
+                }
+            }
             Some(Arc::from(format!("<<{sub} {pred} {obj}>>")))
         }
         // STRLEN/UCASE/LCASE/SUBSTR/ENCODE_FOR_URI and the hashes require a STRING
@@ -543,7 +935,7 @@ fn func_value(f: Builtin, args: &[FExpr], ctx: &Ctx, b: &Row) -> Option<Arc<str>
         Builtin::StrLen => {
             let a = a0()?;
             string_arg_of(f, 0, &a)?;
-            num(lex(&a).chars().count() as f64)
+            int(lex(&a).chars().count() as i128)
         }
         Builtin::UCase => {
             let a = a0()?;
@@ -555,13 +947,42 @@ fn func_value(f: Builtin, args: &[FExpr], ctx: &Ctx, b: &Row) -> Option<Arc<str>
             let lang = string_arg_of(f, 0, &a)?;
             sl(lex(&a).to_lowercase(), lang.as_deref())
         }
-        Builtin::Abs => num(n0()?.abs()),
-        Builtin::Ceil => num(n0()?.ceil()),
-        Builtin::Floor => num(n0()?.floor()),
+        Builtin::Abs => numv(num::abs(n0()?)),
+        Builtin::Ceil => numv(num::round(n0()?, num::Rounding::Ceil)),
+        Builtin::Floor => numv(num::round(n0()?, num::Rounding::Floor)),
         // SPARQL ROUND rounds a tie toward +∞ (`floor(x + 0.5)`), unlike Rust's
-        // `f64::round` which rounds a tie away from zero — so ROUND(-3.5) is -3,
-        // not -4 (caught by the Oxigraph differential).
-        Builtin::Round => num((n0()? + 0.5).floor()),
+        // `f64::round` which rounds a tie away from zero, so ROUND(-3.5) is -3,
+        // not -4 (caught by the Oxigraph differential). Types are kept: a
+        // decimal stays a decimal, an integer an integer.
+        Builtin::Round => numv(num::round(n0()?, num::Rounding::Round)),
+        Builtin::Trunc => numv(num::round(n0()?, num::Rounding::Trunc)),
+        Builtin::Neg => numv(num::neg(n0()?)),
+        // XPath math functions and the OpenMath symbols behind them.
+        Builtin::MathPi
+        | Builtin::MathExp
+        | Builtin::MathExp10
+        | Builtin::MathLog
+        | Builtin::MathLog10
+        | Builtin::MathPow
+        | Builtin::MathSqrt
+        | Builtin::MathSin
+        | Builtin::MathCos
+        | Builtin::MathTan
+        | Builtin::MathAsin
+        | Builtin::MathAcos
+        | Builtin::MathAtan
+        | Builtin::MathAtan2
+        | Builtin::OmE
+        | Builtin::OmRoot
+        | Builtin::OmLog
+        | Builtin::OmMin
+        | Builtin::OmMax => {
+            let mut nums = Vec::with_capacity(args.len());
+            for i in 0..args.len() {
+                nums.push(n_arg(i)?);
+            }
+            Some(Arc::from(mathfn::apply(f, &nums)?.term()))
+        }
         Builtin::Concat => {
             // Every argument must be a string literal (else a type error); the
             // result keeps the common language tag iff all share that same
@@ -638,6 +1059,39 @@ fn func_value(f: Builtin, args: &[FExpr], ctx: &Ctx, b: &Row) -> Option<Arc<str>
             };
             Some(Arc::from(make_literal(&v, None, Some(dt))))
         }
+        // LANGDIR(literal) → the base direction as a plain literal (`"rtl"`),
+        // `""` for a literal without one; a non-literal is an error.
+        Builtin::LangDir => {
+            let a = arg(0)?;
+            if !a.starts_with('"') {
+                diag::not_a_literal(f, &a);
+                return None;
+            }
+            Some(Arc::from(format!(
+                "\"{}\"",
+                crate::terms::lang_dir(&a).unwrap_or_default()
+            )))
+        }
+        // STRLANGDIR(string, lang, dir): a directional language string. The
+        // direction must be exactly `ltr` or `rtl`.
+        Builtin::StrLangDir => {
+            let v = simple_arg(f, &arg(0)?)?;
+            let lang = lex_string_arg(f, 2, &arg(1)?)?;
+            if !is_language_tag(&lang) {
+                diag::bad_arg(f, 2, &arg(1)?);
+                return None;
+            }
+            let dir = lex_string_arg(f, 3, &arg(2)?)?;
+            if dir != "ltr" && dir != "rtl" {
+                diag::bad_arg(f, 3, &arg(2)?);
+                return None;
+            }
+            Some(Arc::from(make_literal(
+                &v,
+                Some(&format!("{lang}--{dir}")),
+                None,
+            )))
+        }
         Builtin::StrLang => {
             let v = simple_arg(f, &arg(0)?)?;
             // The language tag is a simple literal too: not an IRI or a blank
@@ -689,12 +1143,13 @@ fn func_value(f: Builtin, args: &[FExpr], ctx: &Ctx, b: &Row) -> Option<Arc<str>
             s(hash_hex(f, &lex(&a)))
         }
         // Date/time accessors over an xsd:dateTime lexical form.
-        Builtin::Year => num(dtm()?.0 as f64),
-        Builtin::Month => num(dtm()?.1 as f64),
-        Builtin::Day => num(dtm()?.2 as f64),
-        Builtin::Hours => num(dtm()?.3 as f64),
-        Builtin::Minutes => num(dtm()?.4 as f64),
-        Builtin::Seconds => num(dtm()?.5),
+        Builtin::Year => int(i128::from(dtm()?.0)),
+        Builtin::Month => int(i128::from(dtm()?.1)),
+        Builtin::Day => int(i128::from(dtm()?.2)),
+        Builtin::Hours => int(i128::from(dtm()?.3)),
+        Builtin::Minutes => int(i128::from(dtm()?.4)),
+        // SECONDS is an xsd:decimal, whole seconds included.
+        Builtin::Seconds => Some(Arc::from(Number::decimal_from_f64(dtm()?.5)?.term())),
         // TZ → the timezone as a simple literal ("Z", "-08:00", or "").
         Builtin::Tz => s(dtm()?.6),
         // TIMEZONE → an xsd:dayTimeDuration; a value with no timezone errors.
@@ -741,6 +1196,17 @@ fn func_value(f: Builtin, args: &[FExpr], ctx: &Ctx, b: &Row) -> Option<Arc<str>
         // error → `None` (FILTER sees it as false).
         Builtin::Datatype => {
             let a = arg(0)?;
+            // A stored file, or a sealed one the keys open, is the base64 literal it
+            // was built from; a sealed one without its key is `rete:sealed`.
+            let opens = crate::seal::is_sealed_token(&a)
+                && ctx
+                    .rete
+                    .dictionary()
+                    .blobs()
+                    .is_some_and(|b| b.has_key_for(&a));
+            if crate::blob::is_blob_token(&a) || opens {
+                return Some(Arc::from(format!("<{}>", crate::blob::XSD_BASE64)));
+            }
             let Some(iri) = datatype_iri(&a) else {
                 diag::not_a_literal(f, &a);
                 return None;
@@ -797,6 +1263,51 @@ fn func_value(f: Builtin, args: &[FExpr], ctx: &Ctx, b: &Row) -> Option<Arc<str>
             Some(Arc::from(bool_literal(r)))
         }
         // geo3:distance3D(g1, g2) → xsd:double (min AABB gap, literal's own unit).
+        // Stored files (crate::blob). blobSize / blobType answer an inline
+        // base64Binary literal too; blobRef only a stored one.
+        Builtin::BlobSize => {
+            let a = a0()?;
+            if let Some((len, _)) = crate::blob::ref_len_mime(&a) {
+                return int(len as i128);
+            }
+            let l = crate::blob::base64_lexical(&a)?;
+            let pad = l.bytes().rev().take_while(|&c| c == b'=').count();
+            int((l.len() / 4 * 3).saturating_sub(pad) as i128)
+        }
+        Builtin::BlobType => {
+            let a = a0()?;
+            if let Some((_, mime)) = crate::blob::ref_len_mime(&a) {
+                return s(mime);
+            }
+            let l = crate::blob::base64_lexical(&a)?;
+            // as much as sniff reads, so an inline file and a stored copy agree
+            let n = crate::blob::SNIFF_HEAD.div_ceil(3) * 4;
+            let head = crate::blob::b64_decode(&l[..l.len().min(n)])?;
+            s(crate::blob::sniff(&head).to_string())
+        }
+        // isSealed(?x): is the term a sealed value (with or without its key).
+        Builtin::IsSealed => {
+            let a = a0()?;
+            Some(Arc::from(bool_literal(crate::seal::is_sealed_token(&a))))
+        }
+        Builtin::BlobRef => {
+            let t = a0()?;
+            if let Some(r) = crate::seal::SealedRef::parse_token(&t) {
+                let (at, len) = ctx.rete.dictionary().blobs()?.sealed_range(&r)?;
+                return s(format!(
+                    "off={at}&len={len}&type={}&seal=rsl1&slot={}&rel={}",
+                    r.mime.replace('+', "%2B"),
+                    r.slot,
+                    r.rel
+                ));
+            }
+            let r = crate::blob::BlobRef::parse_token(&t)?;
+            let (at, len) = ctx.rete.dictionary().blobs()?.range(&r)?;
+            s(format!(
+                "off={at}&len={len}&type={}",
+                r.mime.replace('+', "%2B")
+            ))
+        }
         Builtin::Geo3Distance => {
             let d =
                 crate::geo3::distance(&geo3_arg(&a0()?)?, &geo3_arg(&args.get(1)?.value(ctx, b)?)?);
@@ -892,7 +1403,13 @@ const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 fn string_arg(token: &str) -> Option<Option<String>> {
     if !is_iri(token) && token.starts_with('"') {
         if let Some(l) = lang_of(token).filter(|l| !l.is_empty()) {
-            return Some(Some(l));
+            // RDF 1.2: the base direction travels with the tag (`ar--rtl`), so
+            // two strings are compatible only with the same direction and a
+            // string function keeps the direction on its result.
+            return Some(Some(match crate::terms::lang_dir(token) {
+                Some(d) => format!("{l}--{d}"),
+                None => l,
+            }));
         }
         if datatype_iri(token).as_deref() == Some(XSD_STRING) {
             return Some(None);
@@ -1102,8 +1619,8 @@ fn uuid_v4() -> String {
 /// numeric datatype — `xsd:integer`, `decimal`, `float`, `double` or one
 /// derived from them, such as `xsd:int` — with a valid lexical form; a string
 /// (or other non-numeric) literal is a type error (`None`).
-fn arith_number(token: &str) -> Option<f64> {
-    value::numeric(token)
+fn arith_number(token: &str) -> Option<Number> {
+    value::number(token)
 }
 
 /// The XSD numeric datatype IRIs accepted as a numeric *source* for a cast.
@@ -1145,7 +1662,8 @@ fn cast_to(token: &str, target: Builtin) -> Option<Arc<str>> {
     const NS: &str = "http://www.w3.org/2001/XMLSchema#";
     let dt = datatype_iri(token);
     let is_string_src = dt.as_deref() == Some(XSD_STRING);
-    let is_numeric_src = is_numeric_dt(dt.as_deref());
+    let is_numeric_src = is_numeric_dt(dt.as_deref())
+        || (dt.as_deref().is_some_and(|d| d.starts_with(NS)) && value::numeric(token).is_some());
     let is_bool_src = dt.as_deref() == Some("http://www.w3.org/2001/XMLSchema#boolean");
     let raw = crate::terms::lexical(token);
     let src = raw.trim();
@@ -1158,19 +1676,25 @@ fn cast_to(token: &str, target: Builtin) -> Option<Arc<str>> {
     };
     // The numeric value of a numeric- or boolean-typed source (`true` → 1).
     let bool_true = src == "true" || src == "1";
-    let numeric_src = || -> Option<f64> {
+    let numeric_src = || -> Option<Number> {
         if is_numeric_src {
-            as_number(token)
+            value::number(token)
         } else if is_bool_src {
-            Some(if bool_true { 1.0 } else { 0.0 })
+            Some(Number::Int(i128::from(bool_true)))
         } else {
             None
         }
     };
+    let number = |n: Number| Some(Arc::from(n.term()));
     match target {
         // Numeric/boolean sources canonicalize (0.0 → "0", "0"^^xsd:boolean →
-        // "false"); a string literal or IRI keeps its lexical value.
-        Builtin::CastString if is_numeric_src => typed(fmt_plain(as_number(token)?), "string"),
+        // "false"); a string literal or IRI keeps its lexical value. A number
+        // is written as XPath's `fn:string` does; an integer past an `i128`
+        // keeps its text.
+        Builtin::CastString if is_numeric_src => typed(
+            value::number(token).map_or_else(|| src.to_string(), Number::string_form),
+            "string",
+        ),
         Builtin::CastString if is_bool_src => {
             typed(if bool_true { "true" } else { "false" }.into(), "string")
         }
@@ -1184,7 +1708,7 @@ fn cast_to(token: &str, target: Builtin) -> Option<Arc<str>> {
             _ => None,
         },
         Builtin::CastBoolean if is_numeric_src => typed(
-            if as_number(token)? != 0.0 {
+            if value::numeric(token).is_some_and(|n| n != 0.0 && !n.is_nan()) {
                 "true"
             } else {
                 "false"
@@ -1193,37 +1717,68 @@ fn cast_to(token: &str, target: Builtin) -> Option<Arc<str>> {
             "boolean",
         ),
         Builtin::CastInteger => {
-            let n: i64 = if is_string_src {
-                is_int_lexical(src)
-                    .then(|| src.trim_start_matches('+').parse().ok())
-                    .flatten()?
+            let n = if is_string_src {
+                num::parse_integer(src)?
             } else {
-                numeric_src()?.trunc() as i64
+                match numeric_src()? {
+                    Number::Int(i) => i,
+                    d @ Number::Dec(..) => match num::round(d, num::Rounding::Trunc) {
+                        Ok(Number::Dec(q, _)) => q,
+                        _ => return None,
+                    },
+                    // NaN and the infinities have no integer.
+                    n => {
+                        let v = n.to_f64().trunc();
+                        if !v.is_finite() || v.abs() >= 1.7e38 {
+                            return None;
+                        }
+                        v as i128
+                    }
+                }
             };
-            typed(n.to_string(), "integer")
+            number(Number::Int(n))
         }
         Builtin::CastDecimal => {
-            let v: f64 = if is_string_src {
-                is_decimal_lexical(src)
-                    .then(|| src.parse().ok())
-                    .flatten()?
+            let n = if is_string_src {
+                if !is_decimal_lexical(src) {
+                    return None;
+                }
+                num::parse_decimal(src)?
             } else {
-                numeric_src()?
+                match numeric_src()? {
+                    Number::Int(i) => Number::Dec(i, 0),
+                    d @ Number::Dec(..) => d,
+                    // The shortest digits that read back as the value, as other
+                    // engines do: `xsd:decimal(0.1e0)` is `0.1`.
+                    Number::Float(f) if f.is_finite() => num::parse_decimal(&format!("{f}"))?,
+                    Number::Double(d) => Number::decimal_from_f64(d)?,
+                    Number::Float(_) => return None,
+                }
             };
-            typed(fmt_plain(v), "decimal")
+            number(n)
         }
         Builtin::CastFloat | Builtin::CastDouble => {
-            let v: f64 = if is_string_src {
-                parse_xsd_double(src)?
+            let is_float = matches!(target, Builtin::CastFloat);
+            let n = if is_string_src {
+                let v = parse_xsd_double(src)?;
+                if is_float {
+                    Number::Float(if v.is_finite() {
+                        src.parse().ok()?
+                    } else {
+                        v as f32
+                    })
+                } else {
+                    Number::Double(v)
+                }
             } else {
-                numeric_src()?
+                let n = numeric_src()?;
+                if is_float {
+                    Number::Float(n.to_f32())
+                } else {
+                    Number::Double(n.to_f64())
+                }
             };
-            let ty = if matches!(target, Builtin::CastFloat) {
-                "float"
-            } else {
-                "double"
-            };
-            typed(fmt_plain(v), ty)
+            number(n)
         }
         _ => None,
     }
@@ -1309,15 +1864,44 @@ fn func_bool(f: Builtin, args: &[FExpr], ctx: &Ctx, b: &Row) -> Option<bool> {
     match f {
         // The type tests never fail on a bound term; an unbound or erroring
         // argument is an error like any other function's (§17.2).
-        Builtin::IsIri => val(0).map(|t| t.starts_with('<')),
-        Builtin::IsBlank => val(0).map(|t| t.starts_with("_:")),
-        Builtin::IsLiteral => val(0).map(|t| t.starts_with('"')),
+        // On a SPARQL-ordered (`0x08`+) dictionary, `GroupCounts` answers all
+        // four RDF term-kind predicates directly from `Val::Id` in O(1) without
+        // decoding any string!
+        Builtin::IsIri | Builtin::IsBlank | Builtin::IsLiteral | Builtin::IsTriple => {
+            let v = args.first()?.val(ctx, b)?;
+            if let Some(kind) = fast_id_term_kind(ctx, &v) {
+                return Some(match f {
+                    Builtin::IsBlank => kind == 0,
+                    Builtin::IsIri => kind == 1,
+                    Builtin::IsLiteral => kind == 2,
+                    _ => kind == 3,
+                });
+            }
+            let t = ctx.resolver.str_of(&v)?;
+            Some(match f {
+                Builtin::IsIri => t.starts_with('<') && !t.starts_with("<<"),
+                Builtin::IsBlank => t.starts_with("_:"),
+                Builtin::IsLiteral => t.starts_with('"'),
+                _ => crate::terms::is_quoted_triple(&t),
+            })
+        }
         // isNumeric: a literal of a numeric datatype WITH a valid lexical form
         // (§17.4.2.4), not any literal whose text parses as a number, which
         // made isNumeric("10") true for an xsd:string.
         Builtin::IsNumeric => val(0).map(|t| is_numeric_term(&t)),
-        // RDF-star: is the argument a quoted triple (`<<s p o>>`)?
-        Builtin::IsTriple => val(0).map(|t| crate::terms::is_quoted_triple(&t)),
+        // SPARQL 1.2 hasLANG / hasLANGDIR: whether a term is a literal with a
+        // language tag / a base direction; false for any other bound term.
+        Builtin::HasLang | Builtin::HasLangDir => {
+            let t = val(0)?;
+            if !t.starts_with('"') {
+                return Some(false);
+            }
+            Some(if f == Builtin::HasLang {
+                crate::terms::lang_tag(&t).is_some_and(|l| !l.is_empty())
+            } else {
+                crate::terms::lang_dir(&t).is_some()
+            })
+        }
         Builtin::Contains => two(|a, c| a.contains(c), diag::MISS_CONTAINS),
         Builtin::StrStarts => two(|a, c| a.starts_with(c), diag::MISS_STRSTARTS),
         Builtin::StrEnds => two(|a, c| a.ends_with(c), diag::MISS_STRENDS),
@@ -1435,16 +2019,16 @@ fn simple_arg(f: Builtin, token: &str) -> Option<String> {
     v
 }
 
-/// `a op c`; `None` for a division by zero (the caller reports it).
+/// `a op c` with XSD type promotion; an error for a zero divisor (integers and
+/// decimals) or a result that does not fit (the caller reports it).
 #[inline]
-fn arith(op: ArithOp, a: f64, c: f64) -> Option<f64> {
-    Some(match op {
-        ArithOp::Add => a + c,
-        ArithOp::Sub => a - c,
-        ArithOp::Mul => a * c,
-        ArithOp::Div if c == 0.0 => return None,
-        ArithOp::Div => a / c,
-    })
+fn arith(op: ArithOp, a: Number, c: Number) -> Result<Number, NumErr> {
+    match op {
+        ArithOp::Add => num::add(a, c),
+        ArithOp::Sub => num::sub(a, c),
+        ArithOp::Mul => num::mul(a, c),
+        ArithOp::Div => num::div(a, c),
+    }
 }
 
 /// One operand of `+ - * /` as a number (with its term, for the division-by-
@@ -1456,7 +2040,7 @@ fn arith_operand(
     e: &FExpr,
     ctx: &Ctx,
     b: &Row,
-) -> Option<(f64, Arc<str>)> {
+) -> Option<(Number, Arc<str>)> {
     let Some(t) = e.value(ctx, b) else {
         missing_operand(diag::Site::arith(op), pos, e);
         return None;
@@ -1464,7 +2048,12 @@ fn arith_operand(
     match arith_number(&t) {
         Some(n) => Some((n, t)),
         None => {
-            diag::not_a_number(diag::Site::arith(op), pos, &t);
+            // A valid number an `i128` cannot hold is not a type error.
+            if value::numeric(&t).is_some() {
+                diag::overflow(diag::Site::arith(op));
+            } else {
+                diag::not_a_number(diag::Site::arith(op), pos, &t);
+            }
             None
         }
     }
@@ -1564,13 +2153,22 @@ pub(super) enum SortKey {
     Bound(value::OrderKey),
     Slot {
         section: u8,
-        id: u32,
+        id: u64,
         /// The tagged value, for the decode a cross-section comparison needs.
         val: crate::row::Val,
         decoded: std::cell::OnceCell<Option<value::OrderKey>>,
         /// This key's rank in each dictionary section: how many terms of the
         /// section sort before it (see [`SortKey::rank_in`]).
-        ranks: [std::cell::OnceCell<Option<u32>>; 4],
+        ranks: [std::cell::OnceCell<Option<u64>>; 4],
+    },
+    /// Group 3 (`G_TYPED`) literal decoded from an 8 KiB `VALUES_DATA` page
+    /// without touching `DICT_DATA`.
+    Typed {
+        section: u8,
+        local_id: u32,
+        class: value::Class,
+        val: crate::row::Val,
+        decoded: std::cell::OnceCell<Option<value::OrderKey>>,
     },
 }
 
@@ -1583,18 +2181,35 @@ impl SortKey {
     }
 
     /// The key of a bound value: by id when the dictionary can say where it
-    /// sorts, else decoded.
+    /// sorts, else via `P_VALUES` binary pages for Group 3 literals, else decoded.
     pub(super) fn of_val(ctx: &Ctx, val: &crate::row::Val) -> Self {
-        match ctx.resolver.order_slot(val) {
-            Some((section, id)) => SortKey::Slot {
+        if let Some((section, id)) = ctx.resolver.order_slot(val) {
+            return SortKey::Slot {
                 section,
                 id,
                 val: val.clone(),
                 decoded: std::cell::OnceCell::new(),
                 ranks: Default::default(),
-            },
-            None => SortKey::of(ctx.resolver.str_of(val)),
+            };
         }
+        if let (Some(tv), crate::row::Val::Id(id)) = (ctx.rete.typed_values(), val) {
+            if let Ok(nid) = u32::try_from(*id) {
+                if let Some((crate::term_order::G_TYPED, si, local)) = tv.node_group(nid) {
+                    if let Ok(Some(entry)) = tv.lookup_section_local(si as usize, local) {
+                        if let Some(class) = entry.to_class(tv.datatypes()) {
+                            return SortKey::Typed {
+                                section: si,
+                                local_id: local,
+                                class,
+                                val: val.clone(),
+                                decoded: std::cell::OnceCell::new(),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        SortKey::of(ctx.resolver.str_of(val))
     }
 
     /// The key as a decoded value; `None` for an unbound one.
@@ -1602,7 +2217,7 @@ impl SortKey {
         match self {
             SortKey::Unbound => None,
             SortKey::Bound(k) => Some(k),
-            SortKey::Slot { val, decoded, .. } => decoded
+            SortKey::Slot { val, decoded, .. } | SortKey::Typed { val, decoded, .. } => decoded
                 .get_or_init(|| ctx.resolver.str_of(val).map(value::OrderKey::new))
                 .as_ref(),
         }
@@ -1611,14 +2226,16 @@ impl SortKey {
     /// Has this key been decoded already (a bound that stays, not a row passing)?
     fn is_decoded(&self) -> bool {
         match self {
-            SortKey::Slot { decoded, .. } => decoded.get().is_some(),
+            SortKey::Slot { decoded, .. } | SortKey::Typed { decoded, .. } => {
+                decoded.get().is_some()
+            }
             _ => true,
         }
     }
 
     /// How many terms of dictionary section `section` sort before this key,
     /// decoding it once and reading the one chunk it routes to; cached.
-    fn rank_in(&self, section: u8, ctx: &Ctx) -> Option<u32> {
+    fn rank_in(&self, section: u8, ctx: &Ctx) -> Option<u64> {
         let SortKey::Slot { ranks, .. } = self else {
             return None;
         };
@@ -1665,6 +2282,55 @@ impl SortKey {
                 }
                 Self::cmp_decoded(self, other, ctx)
             }
+            (
+                SortKey::Typed {
+                    section: sa,
+                    local_id: la,
+                    class: ca,
+                    ..
+                },
+                SortKey::Typed {
+                    section: sb,
+                    local_id: lb,
+                    class: cb,
+                    ..
+                },
+            ) => {
+                let ord = cmp_typed_classes(ca, cb);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                if sa == sb {
+                    // Group 3 terms within one `0x08` dictionary section are
+                    // sorted bytewise by token (`a.cmp(b)`), matching `order_cmp`'s
+                    // tie-breaker without reading `DICT_DATA`.
+                    return la.cmp(lb);
+                }
+                Self::cmp_decoded(self, other, ctx)
+            }
+            (
+                SortKey::Typed { .. },
+                SortKey::Slot {
+                    section: sb,
+                    id: lb,
+                    ..
+                },
+            ) => {
+                if *sb == 3 {
+                    return Ordering::Greater; // predicates are IRIs (rank 1 < 3..=5)
+                }
+                if let (Some(tv), Ok(lb32)) = (ctx.rete.typed_values(), u32::try_from(*lb)) {
+                    if let Some(grp) = tv.section_local_group(*sb as usize, lb32) {
+                        return if grp == crate::term_order::G_TRIPLE {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        };
+                    }
+                }
+                Self::cmp_decoded(self, other, ctx)
+            }
+            (SortKey::Slot { .. }, SortKey::Typed { .. }) => other.cmp(self, ctx).reverse(),
             (a, b) => Self::cmp_decoded(a, b, ctx),
         }
     }
@@ -2348,7 +3014,7 @@ mod tests {
     #[test]
     fn lexical_numeric_cast_datetime_and_comparison_helpers_reject_bad_inputs() {
         assert_eq!(arith_number("\"2\""), None);
-        assert_eq!(arith_number("2"), Some(2.0));
+        assert_eq!(arith_number("2"), Some(Number::Int(2)));
         assert!(is_numeric_dt(Some(&format!("{XSD}double"))));
         assert!(!is_numeric_dt(Some(&format!("{XSD}string"))));
         assert!(is_int_lexical("-12"));

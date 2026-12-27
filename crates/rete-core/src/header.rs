@@ -32,6 +32,10 @@ pub const MAGIC: [u8; 4] = *b"RETE";
 /// `0x05` file can need a reader newer than the one that froze `0x05`.
 pub const CURRENT_FORMAT_VERSION: u8 = 0x08;
 
+/// Highest format generation accepted by this reader (`0x09` adds optional
+/// Group 4 triple-term dictionary chunk elision).
+pub const MAX_READ_FORMAT_VERSION: u8 = 0x09;
+
 /// Format generation `0x05` (stable generation 1, the 1 KiB section-directory
 /// layout this module parses). Every reader still reads it while the catalog is
 /// converted; the memory-bounded build, `merge` and `recard` still write it
@@ -47,6 +51,11 @@ pub const LEGACY_FORMAT_VERSION: u8 = 0x05;
 /// constant may yet be raised and a `0x05` file may yet need a rebuild. See
 /// `docs/compatibility.md`.
 pub const MIN_STABLE_READ_VERSION: u8 = 0x05;
+
+/// Newest format generation this reader accepts: [`CURRENT_FORMAT_VERSION`]
+/// plus format `0x09` (the shape-order section, written with
+/// `--subject-layout shape`).
+pub const NEWEST_READ_VERSION: u8 = 0x09;
 
 /// Fixed header size in bytes.
 pub const HEADER_LEN: usize = 1024;
@@ -103,6 +112,12 @@ pub const FLAG_TEXT_INDEX_NAMED_GRAPHS: u8 = 0b0001_0000;
 /// generation on such an image.
 pub const FLAG_SPARQL_TERM_ORDER: u8 = 0b0010_0000;
 
+/// Flag bit of an in-memory `0x05` staging image (paired with
+/// [`FLAG_SPARQL_TERM_ORDER`]): `SPO` was built only so the `0x09` writer can
+/// derive `ShapeOrder`, and must be omitted from the stored `0x09` index
+/// (`--permutations 2`, `POS + OSP`).
+pub const FLAG_OMIT_SPO_09: u8 = 0b0100_0000;
+
 /// Length of the BLAKE3 self-digest that heads a predicate-restricted text
 /// index section ([`SectionKind::TextIndexPartial`], kind 11):
 /// `digest = blake3(section[16..])[..16]`, the same rule as the LABEL_INDEX and
@@ -138,6 +153,15 @@ pub enum SectionKind {
     /// ([`TEXT_INDEX_PARTIAL_DIGEST_LEN`]) instead; the kind-6 layout follows
     /// it ([`Header::text_index_payload`]).
     TextIndexPartial,
+    /// The **postings** text index (kind 12, `rete build --text-index` since 0.8): a
+    /// token → per-property runs of (literal id, term frequency, length) postings,
+    /// with the statistics BM25 needs, see [`crate::text_index2`]. Its own kind, so
+    /// that a reader which predates it leaves it unopened and scans instead of
+    /// pruning `FILTER(CONTAINS(…))` with subject ids this section does not hold.
+    /// Mapped onto the same `text_index_*` fields as kinds 6 and 11 with
+    /// [`Header::text_index_v2`] set; like kind 11 it is outside the content hash
+    /// and starts with its own 16-byte digest ([`TEXT_INDEX_PARTIAL_DIGEST_LEN`]).
+    TextIndexPostings,
     /// Build-conditions record (timestamp, builder version, build parameters,
     /// measured starter-query costs), stored as an opaque JSON blob owned by the
     /// application layer (the CLI). **Deliberately excluded from the content
@@ -167,6 +191,35 @@ pub enum SectionKind {
     Unknown(u16),
 }
 
+/// The blob section ([`crate::blob`]) inside a `0x05` image the in-RAM build
+/// makes on its way to `0x08` ([`crate::build_record::finish_in_ram`] carries
+/// it to `0x08` data kind 24). Never in a written `0x05` file: a `0x05` reader
+/// could not expand the reference terms, so a legacy write refuses it.
+pub const BLOB_DATA_05: SectionKind = SectionKind::Unknown(24);
+
+/// The seal section ([`crate::seal`]) in the same transient `0x05` image: the
+/// JSON the `0x08` writer stores as front kind 9. Never in a written `0x05` file.
+pub const SEAL_05: SectionKind = SectionKind::Unknown(25);
+
+/// The spatial index ([`crate::spatial_index`]) inside a transient `0x05` image
+/// on its way to `0x08` (`tag::SPATIAL`, `SPATIAL_LEAVES`, `SPATIAL_DATA`).
+pub const SPATIAL_INDEX_05: SectionKind = SectionKind::Unknown(26);
+
+/// The vector ANN index ([`crate::vector_index`]) inside a transient `0x05`
+/// image on its way to `0x08` (`tag::VECTORS`, `VECTOR_LEAVES`, `VECTOR_DATA`).
+pub const VECTOR_INDEX_05: SectionKind = SectionKind::Unknown(27);
+
+/// Transient build-option marker for `--csr` ([`crate::csr_section`]) inside an
+/// in-RAM `0x05` image on its way to `0x08` ([`crate::build_record::finish_in_ram`]).
+/// Never in a written `0x05` file: a legacy `0x05` write refuses it.
+pub const CSR_OPT_05: SectionKind = SectionKind::Unknown(28);
+
+/// The blind index of sealed literals ([`crate::seal::SealIndex`]) in the same
+/// transient `0x05` image: what the `0x08` writer stores as data kind 31
+/// ([`crate::v06::kind::SEAL_INDEX`]). The kind numbers of the transient image
+/// are its own: 25 there is the seal JSON, which `0x08` keeps in front kind 9.
+pub const SEAL_INDEX_05: SectionKind = SectionKind::Unknown(29);
+
 impl SectionKind {
     fn to_u16(self) -> u16 {
         match self {
@@ -181,6 +234,7 @@ impl SectionKind {
             SectionKind::Schema => 9,
             SectionKind::QuadIndex => 10,
             SectionKind::TextIndexPartial => 11,
+            SectionKind::TextIndexPostings => 12,
             SectionKind::Unknown(k) => k,
         }
     }
@@ -198,6 +252,7 @@ impl SectionKind {
             9 => SectionKind::Schema,
             10 => SectionKind::QuadIndex,
             11 => SectionKind::TextIndexPartial,
+            12 => SectionKind::TextIndexPostings,
             other => SectionKind::Unknown(other),
         }
     }
@@ -274,6 +329,9 @@ pub struct Header {
     /// read) as [`SectionKind::TextIndexPartial`] rather than
     /// [`SectionKind::TextIndex`]. `false` for every file without one.
     pub text_index_partial: bool,
+    /// The text index is the postings kind ([`SectionKind::TextIndexPostings`],
+    /// kind 12) rather than kind 6 or 11. `false` for every file without one.
+    pub text_index_v2: bool,
     /// Build-conditions section (0 if absent). See [`SectionKind::BuildInfo`]:
     /// an opaque per-build record that is **not** covered by the content hash.
     pub build_info_offset: u64,
@@ -358,7 +416,9 @@ impl Header {
         ];
         if self.text_index_len > 0 {
             entries.push(entry(
-                if self.text_index_partial {
+                if self.text_index_v2 {
+                    SectionKind::TextIndexPostings
+                } else if self.text_index_partial {
                     SectionKind::TextIndexPartial
                 } else {
                     SectionKind::TextIndex
@@ -410,11 +470,11 @@ impl Header {
                     _ => HeaderError::Malformed06("unreadable"),
                 });
         }
-        if !(MIN_STABLE_READ_VERSION..=CURRENT_FORMAT_VERSION).contains(&b[4]) {
+        if !(MIN_STABLE_READ_VERSION..=NEWEST_READ_VERSION).contains(&b[4]) {
             return Err(HeaderError::UnsupportedVersion {
                 found: b[4],
                 min: MIN_STABLE_READ_VERSION,
-                max: CURRENT_FORMAT_VERSION,
+                max: NEWEST_READ_VERSION,
             });
         }
         let u16_at = |o: usize| u16::from_le_bytes(b[o..o + 2].try_into().unwrap());
@@ -458,6 +518,7 @@ impl Header {
             text_index_offset: 0,
             text_index_len: 0,
             text_index_partial: false,
+            text_index_v2: false,
             build_info_offset: 0,
             build_info_len: 0,
             extra_sections: Vec::new(),
@@ -492,11 +553,19 @@ impl Header {
                     h.text_index_offset = offset;
                     h.text_index_len = length;
                     h.text_index_partial = false;
+                    h.text_index_v2 = false;
                 }
                 SectionKind::TextIndexPartial => {
                     h.text_index_offset = offset;
                     h.text_index_len = length;
                     h.text_index_partial = true;
+                    h.text_index_v2 = false;
+                }
+                SectionKind::TextIndexPostings => {
+                    h.text_index_offset = offset;
+                    h.text_index_len = length;
+                    h.text_index_partial = false;
+                    h.text_index_v2 = true;
                 }
                 SectionKind::BuildInfo => {
                     h.build_info_offset = offset;
@@ -525,6 +594,16 @@ impl Header {
     /// The SCHEMA section (kind 9), if the file carries a non-empty one.
     pub fn schema_section(&self) -> Option<Section> {
         self.section(SectionKind::Schema).filter(|s| s.length > 0)
+    }
+
+    /// The spatial index carrier section, if present.
+    pub fn spatial_index_section(&self) -> Option<Section> {
+        self.section(SPATIAL_INDEX_05).filter(|s| s.length > 0)
+    }
+
+    /// The vector ANN index carrier section, if present.
+    pub fn vector_index_section(&self) -> Option<Section> {
+        self.section(VECTOR_INDEX_05).filter(|s| s.length > 0)
     }
 
     pub fn has_quads(&self) -> bool {
@@ -602,12 +681,18 @@ impl Header {
         self.flags & FLAG_TEXT_INDEX_NAMED_GRAPHS != 0
     }
 
+    /// Does the text index carry its own leading 16-byte digest (kind 11 or 12)
+    /// instead of being folded into the content hash?
+    pub fn text_index_self_digested(&self) -> bool {
+        self.text_index_partial || self.text_index_v2
+    }
+
     /// The `(offset, length)` of the text index's payload — the token-table
     /// varint, the token table and the postings. That is the whole section for
     /// kind 6; a kind-11 section starts with its 16-byte self-digest, which this
     /// skips. `(offset, 0)` past a kind-11 section too short for its digest.
     pub fn text_index_payload(&self) -> (u64, u64) {
-        if self.text_index_partial {
+        if self.text_index_self_digested() {
             (
                 self.text_index_offset
                     .saturating_add(TEXT_INDEX_PARTIAL_DIGEST_LEN),
@@ -629,13 +714,18 @@ impl Header {
             SectionKind::Index => (self.root_dir_offset, self.root_dir_len),
             SectionKind::PyramidMeta => (self.pyramid_meta_offset, self.pyramid_meta_len),
             SectionKind::NamedGraphs => (self.named_graphs_offset, self.named_graphs_len),
-            SectionKind::TextIndex if !self.text_index_partial => {
+            SectionKind::TextIndex if !self.text_index_partial && !self.text_index_v2 => {
                 (self.text_index_offset, self.text_index_len)
             }
             SectionKind::TextIndexPartial if self.text_index_partial => {
                 (self.text_index_offset, self.text_index_len)
             }
-            SectionKind::TextIndex | SectionKind::TextIndexPartial => (0, 0),
+            SectionKind::TextIndexPostings if self.text_index_v2 => {
+                (self.text_index_offset, self.text_index_len)
+            }
+            SectionKind::TextIndex
+            | SectionKind::TextIndexPartial
+            | SectionKind::TextIndexPostings => (0, 0),
             SectionKind::BuildInfo => (self.build_info_offset, self.build_info_len),
             SectionKind::LabelIndex
             | SectionKind::Schema
@@ -681,11 +771,19 @@ impl Header {
                 self.text_index_offset = offset;
                 self.text_index_len = length;
                 self.text_index_partial = false;
+                self.text_index_v2 = false;
             }
             SectionKind::TextIndexPartial => {
                 self.text_index_offset = offset;
                 self.text_index_len = length;
                 self.text_index_partial = true;
+                self.text_index_v2 = false;
+            }
+            SectionKind::TextIndexPostings => {
+                self.text_index_offset = offset;
+                self.text_index_len = length;
+                self.text_index_partial = false;
+                self.text_index_v2 = true;
             }
             SectionKind::BuildInfo => {
                 self.build_info_offset = offset;
@@ -764,6 +862,7 @@ mod tests {
             text_index_offset: 0,
             text_index_len: 0,
             text_index_partial: false,
+            text_index_v2: false,
             build_info_offset: 0,
             build_info_len: 0,
             extra_sections: Vec::new(),
@@ -885,7 +984,7 @@ mod tests {
                 HeaderError::UnsupportedVersion {
                     found,
                     min: 0x05,
-                    max: 0x08
+                    max: 0x09
                 } if *found == old
             ));
             assert!(error
@@ -893,7 +992,7 @@ mod tests {
                 .contains("Pre-1.0 files must be rebuilt from RDF source with `rete build`"));
         }
 
-        for unsupported in [0x00, 0x09, 0xff] {
+        for unsupported in [0x00, 0x0a, 0xff] {
             let mut bytes = current;
             bytes[4] = unsupported;
             assert!(matches!(
@@ -901,7 +1000,7 @@ mod tests {
                 Err(HeaderError::UnsupportedVersion {
                     found,
                     min: 0x05,
-                    max: 0x08
+                    max: 0x09
                 }) if found == unsupported
             ));
         }

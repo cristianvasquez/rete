@@ -103,7 +103,7 @@ pub(super) fn query_ctx<'a>(rete: &'a Rete, sel: &Select) -> Ctx<'a> {
     Ctx::new(rete, slots)
 }
 
-fn collect_plan_slots(plan: &Plan, slots: &mut Slots) {
+pub(super) fn collect_plan_slots(plan: &Plan, slots: &mut Slots) {
     match plan {
         Plan::Bgp(patterns) => collect_pattern_slots(patterns, slots),
         Plan::Join(l, r) | Plan::Union(l, r) | Plan::Minus(l, r) => {
@@ -167,6 +167,30 @@ fn collect_plan_slots(plan: &Plan, slots: &mut Slots) {
                 slots.add(v);
             }
         }
+        Plan::TextQuery(spec) => {
+            if let PatternTerm::Var(v) = &spec.subject {
+                slots.add(v);
+            }
+            for v in spec.score.iter().chain(&spec.literal) {
+                slots.add(v);
+            }
+        }
+        Plan::VectorQuery(spec) => {
+            if let PatternTerm::Var(v) = &spec.subject {
+                slots.add(v);
+            }
+            for v in spec.score.iter().chain(&spec.literal) {
+                slots.add(v);
+            }
+        }
+        Plan::SpatialQuery(spec) => {
+            if let PatternTerm::Var(v) = &spec.subject {
+                slots.add(v);
+            }
+            for v in spec.geom_var.iter().chain(&spec.dist_var) {
+                slots.add(v);
+            }
+        }
         Plan::Graph(target, inner) => {
             if let GraphTarget::Var(v) = target {
                 slots.add(v);
@@ -183,7 +207,7 @@ fn collect_plan_slots(plan: &Plan, slots: &mut Slots) {
     }
 }
 
-fn collect_expr_slots(e: &FExpr, slots: &mut Slots) {
+pub(super) fn collect_expr_slots(e: &FExpr, slots: &mut Slots) {
     match e {
         FExpr::Var(v) | FExpr::Bound(v) => {
             slots.add(v);
@@ -268,9 +292,20 @@ fn mark_certain(ctx: &Ctx, plan: &Plan, m: &mut [bool]) {
             }
         }
         Plan::Filter(_, inner) => mark_certain(ctx, inner, m),
-        // A BIND may error (leaving its var unbound), so it is never *certain* —
-        // only the inner's certain slots carry through.
-        Plan::Extend(_, _, inner) => mark_certain(ctx, inner, m),
+        // A BIND may error (leaving its var unbound), so it is *certain* only
+        // when its expression cannot: `TRIPLE(…)` of terms the inner plan always
+        // binds, which is how a quoted-triple pattern is joined with the plain
+        // patterns that bind its parts (see `lower_bgp_built`). Otherwise only
+        // the inner's certain slots carry through.
+        Plan::Extend(v, expr, inner) => {
+            mark_certain(ctx, inner, m);
+            let inner_certain = certain_bound(ctx, inner, m.len());
+            if cannot_fail(ctx, expr, &inner_certain) {
+                if let Some(i) = ctx.slots.slot(v) {
+                    m[i] = true;
+                }
+            }
+        }
         // A subquery's projected (and aggregate/BIND result) variables are
         // reliably bound in each solution it yields.
         Plan::Subquery(sub) => {
@@ -308,6 +343,31 @@ fn mark_certain(ctx: &Ctx, plan: &Plan, m: &mut [bool]) {
         Plan::LeftJoin(l, _, _) | Plan::Minus(l, _) => mark_certain(ctx, l, m),
         // A remote endpoint may leave any variable unbound (OPTIONAL inside the
         // block, a SILENT failure's empty solution) — nothing is certain.
+        // The subject, score and literal are bound in every hit.
+        Plan::TextQuery(spec) => {
+            if let PatternTerm::Var(v) = &spec.subject {
+                mark_var(v, m);
+            }
+            for v in spec.score.iter().chain(&spec.literal) {
+                mark_var(v, m);
+            }
+        }
+        Plan::VectorQuery(spec) => {
+            if let PatternTerm::Var(v) = &spec.subject {
+                mark_var(v, m);
+            }
+            for v in spec.score.iter().chain(&spec.literal) {
+                mark_var(v, m);
+            }
+        }
+        Plan::SpatialQuery(spec) => {
+            if let PatternTerm::Var(v) = &spec.subject {
+                mark_var(v, m);
+            }
+            for v in spec.geom_var.iter().chain(&spec.dist_var) {
+                mark_var(v, m);
+            }
+        }
         Plan::Service { .. } => {}
         Plan::Graph(target, inner) => {
             if let GraphTarget::Var(v) = target {
@@ -320,6 +380,20 @@ fn mark_certain(ctx: &Ctx, plan: &Plan, m: &mut [bool]) {
                 mark_var(v, m);
             }
         }
+    }
+}
+
+/// Whether evaluating `expr` over a row that binds (at least) the `certain`
+/// slots always yields a value: a constant, a variable certainly bound, or
+/// `TRIPLE(…)` of such, which only joins three terms into a token.
+fn cannot_fail(ctx: &Ctx, expr: &FExpr, certain: &[bool]) -> bool {
+    match expr {
+        FExpr::Const(_) => true,
+        FExpr::Var(v) => ctx.slots.slot(v).is_some_and(|i| certain[i]),
+        FExpr::Func(Builtin::QuotedToken, args) => {
+            args.len() == 3 && args.iter().all(|a| cannot_fail(ctx, a, certain))
+        }
+        _ => false,
     }
 }
 
@@ -389,6 +463,30 @@ fn mark_possible(ctx: &Ctx, plan: &Plan, m: &mut [bool]) {
             mark_possible(ctx, r, m);
         }
         Plan::Minus(l, _) => mark_possible(ctx, l, m),
+        Plan::TextQuery(spec) => {
+            if let PatternTerm::Var(v) = &spec.subject {
+                mark_var(v, m);
+            }
+            for v in spec.score.iter().chain(&spec.literal) {
+                mark_var(v, m);
+            }
+        }
+        Plan::VectorQuery(spec) => {
+            if let PatternTerm::Var(v) = &spec.subject {
+                mark_var(v, m);
+            }
+            for v in spec.score.iter().chain(&spec.literal) {
+                mark_var(v, m);
+            }
+        }
+        Plan::SpatialQuery(spec) => {
+            if let PatternTerm::Var(v) = &spec.subject {
+                mark_var(v, m);
+            }
+            for v in spec.geom_var.iter().chain(&spec.dist_var) {
+                mark_var(v, m);
+            }
+        }
         Plan::Service { vars, .. } | Plan::DistinctUnion { vars, .. } => {
             for v in vars {
                 mark_var(v, m);
@@ -465,7 +563,7 @@ fn raw_solutions_in(ctx: &Ctx, sel: &Select) -> Vec<Row> {
         // Grouping runs directly on the integer rows â€” only group keys and the
         // values an aggregate needs are ever resolved.
         Some(g) => aggregate(ctx, active, eval_plan_iter(ctx, active, nf, &sel.plan), g),
-        None => eval_plan_iter(ctx, active, nf, &sel.plan).collect(),
+        None => crate::guard::collect_held(eval_plan_iter(ctx, active, nf, &sel.plan)),
     };
     let mut cache = ExistsCache::new();
     for row in raw.iter_mut() {
@@ -510,8 +608,8 @@ fn apply_extends_row(
 ) {
     for (var, expr) in extends.iter().rev() {
         if let Some(slot) = ctx.slots.slot(var) {
-            if let Some(v) = expr.value_in(ctx, active, row, cache) {
-                row[slot] = Some(ctx.resolver.canon_term(&v));
+            if let Some(v) = expr.val_in(ctx, active, row, cache) {
+                row[slot] = Some(v);
             }
         }
     }
@@ -534,36 +632,59 @@ fn active_index<'a>(
     sel: &Select,
     merged: &'a mut Option<GraphIndex>,
 ) -> &'a GraphIndex {
-    match &sel.from[..] {
-        [] if sel.union_default => {
+    if let Some(gi) = borrowed_index(rete, &sel.from, sel.union_default) {
+        return gi;
+    }
+    &*merged.insert(merged_index(rete, &sel.from, sel.union_default))
+}
+
+/// The active default graph when it is one of the file's own indexes, borrowed
+/// as it is: `None` when it has to be built ([`merged_index`]). Shared with the
+/// id-level edge projection ([`crate::edges`]), which scopes its scan the same
+/// way a query does.
+pub(crate) fn borrowed_index<'a>(
+    rete: &'a Rete,
+    from: &[String],
+    union_default: bool,
+) -> Option<&'a GraphIndex> {
+    match from {
+        [] if union_default => {
             // Counted, not listed: listing resolves every graph name.
             let named = rete.named_graph_count();
             if named == 0 {
-                return rete.default_index(); // no named graphs — union is the default graph
+                return Some(rete.default_index()); // no named graphs — union is the default graph
             }
             // Emptiness read off the SPO tile *directory* (already resident on
             // a lazy open) — no tile fetch, no materialization.
-            if named == 1 && rete.default_index().tile_sections()[0].is_empty() {
+            if named == 1 && rete.default_index().stores_nothing() {
                 if let Some((_, gi)) = rete.named_graph_at(0) {
-                    return gi;
+                    return Some(gi);
                 }
             }
+            None
+        }
+        [] => Some(rete.default_index()),
+        [g] => rete.graph_index(g),
+        _ => None,
+    }
+}
+
+/// The active default graph when [`borrowed_index`] has none: a quad index with
+/// graph-last orders is streamed, anything else is merged into a new index.
+pub(crate) fn merged_index(rete: &Rete, from: &[String], union_default: bool) -> GraphIndex {
+    match from {
+        [] if union_default => {
             // A quad index with graph-last orders is streamed, never merged.
             if let Some(u) = rete.union_default_index() {
-                return &*merged.insert(u);
+                return u;
             }
             // Any other layout has no order to stream the union in: its
             // graphs are merged into one index, which reads them all.
             super::diag::union_materialized();
-            &*merged.insert(merge_union_default(rete))
+            merge_union_default(rete)
         }
-        [] => rete.default_index(),
-        [g] => match rete.graph_index(g) {
-            Some(gi) => gi,
-            // A missing graph contributes nothing: an empty merge.
-            None => &*merged.insert(merge_graphs(rete, &sel.from)),
-        },
-        _ => &*merged.insert(merge_graphs(rete, &sel.from)),
+        // A missing graph contributes nothing: an empty merge.
+        _ => merge_graphs(rete, from),
     }
 }
 
@@ -663,7 +784,7 @@ fn row_var(ctx: &Ctx, name: &str, b: &Row) -> Option<String> {
 fn inst_term(ctx: &Ctx, t: &TermPattern, b: &Row) -> Option<String> {
     match t {
         TermPattern::NamedNode(n) => Some(n.to_string()),
-        TermPattern::Literal(l) => Some(l.to_string()),
+        TermPattern::Literal(l) => Some(super::sparql12::dir_token(&l.to_string()).into_owned()),
         TermPattern::BlankNode(bn) => Some(bn.to_string()),
         TermPattern::Variable(v) => row_var(ctx, v.as_str(), b),
         // RDF-star: a quoted triple in a CONSTRUCT template instantiates
@@ -818,10 +939,13 @@ fn select_rows_on_sink(
         .set(sel.limit.is_none() || sel.group.is_some() || !sel.order.is_empty());
     // A grouped query whose driving scan can be cut into slices is folded on
     // several threads (`par_agg`); what comes back is the group rows.
-    let grouped = sel
-        .group
-        .as_ref()
-        .and_then(|g| super::par_agg::aggregate_shards(ctx, sel, active, nf, g));
+    let grouped = (ctx.rete.index64().is_none())
+        .then(|| {
+            sel.group
+                .as_ref()
+                .and_then(|g| super::par_agg::aggregate_shards(ctx, sel, active, nf, g))
+        })
+        .flatten();
     match grouped {
         Some(rows) => finish_select_rows(ctx, active, sel, Box::new(rows.into_iter()), true, sink),
         None => {
@@ -923,7 +1047,18 @@ fn finish_select_rows<'a, 'q>(
     // stops the scan as soon as enough distinct rows have surfaced.
     if sel.distinct {
         let mut seen: std::collections::HashSet<Row> = std::collections::HashSet::new();
-        source = Box::new(source.filter(move |row| seen.insert(row.clone())));
+        source = Box::new(source.filter(move |row| {
+            // A stopped query keeps nothing more (it may still be handed rows
+            // already held, which would otherwise all land in the set).
+            if crate::guard::stopped() {
+                return false;
+            }
+            let new = seen.insert(row.clone());
+            if new && seen.len().is_multiple_of(1024) && crate::guard::rows_held(seen.len()) {
+                return false;
+            }
+            new
+        }));
     }
 
     // Slice to the bounded result page first, then coalesce the dictionary
@@ -940,7 +1075,7 @@ fn finish_select_rows<'a, 'q>(
         Some(sink) if sel.group.is_none() && sel.order.is_empty() => {
             stream_rows(ctx, sel, sliced, sink)
         }
-        _ => sliced.collect(),
+        _ => crate::guard::collect_held(sliced),
     }
 }
 
@@ -969,6 +1104,13 @@ fn stream_rows(
     for row in rows {
         out.push(row);
         let n = out.len();
+        // The rows held here count against the row limit like any collected
+        // relation ([`crate::guard::collect_held`]): this loop is the streamed
+        // path's collect, and without the count a streamed query was the one
+        // way past `max_rows_held`.
+        if n.is_multiple_of(1024) && crate::guard::rows_held(n) {
+            break;
+        }
         let flush = if n <= wanted {
             n >= 2 * sent || sink.due()
         } else {
@@ -1002,6 +1144,7 @@ fn stream_rows(
         sink.rows(&vars, decoded, n);
         sent = end;
     }
+    let _ = crate::guard::rows_held(out.len());
     out
 }
 
@@ -1095,7 +1238,9 @@ fn join_rows(
     let mut buckets: HashMap<Vec<Val>, Vec<usize>> = HashMap::new();
     let mut partial: Vec<usize> = Vec::new();
     for (i, row) in right.iter().enumerate() {
-        crate::guard::check();
+        if crate::guard::check() {
+            break;
+        }
         match key
             .iter()
             .map(|&s| row[s].clone())
@@ -1153,7 +1298,9 @@ fn minus_rows(ctx: &Ctx, left: Vec<Row>, right: Vec<Row>) -> Vec<Row> {
     let mut buckets: HashMap<Vec<Val>, Vec<usize>> = HashMap::new();
     let mut partial: Vec<usize> = Vec::new();
     for (i, row) in right.iter().enumerate() {
-        crate::guard::check();
+        if crate::guard::check() {
+            break;
+        }
         match key
             .iter()
             .map(|&s| row[s].clone())
@@ -1385,28 +1532,23 @@ fn sort_key(
     row: &Row,
     cache: &mut ExistsCache,
 ) -> SortKey {
-    if let FExpr::Var(v) = e {
-        return match ctx.slots.slot(v).and_then(|slot| row[slot].as_ref()) {
-            Some(val) => SortKey::of_val(ctx, val),
-            None => SortKey::Unbound,
-        };
+    match e.val_in(ctx, active, row, cache) {
+        Some(val) => SortKey::of_val(ctx, &val),
+        None => SortKey::Unbound,
     }
-    SortKey::of(e.value_in(ctx, active, row, cache))
 }
 
 fn sort_all(ctx: &Ctx, active: &GraphIndex, rows: RowIter, order: &[(FExpr, bool)]) -> Vec<Row> {
     // (`sort_key` below: ids the dictionary order covers are not decoded.)
     let mut cache = ExistsCache::new();
-    let mut keyed: Vec<(Vec<SortKey>, usize, Row)> = rows
-        .enumerate()
-        .map(|(seq, b)| {
+    let mut keyed: Vec<(Vec<SortKey>, usize, Row)> =
+        crate::guard::collect_held(rows.enumerate().map(|(seq, b)| {
             let keys = order
                 .iter()
                 .map(|(e, _)| sort_key(ctx, active, e, &b, &mut cache))
                 .collect();
             (keys, seq, b)
-        })
-        .collect();
+        }));
     keyed.sort_by(|a, b| cmp_keyed(ctx, order, a, b));
     keyed.into_iter().map(|(_, _, b)| b).collect()
 }
@@ -1473,7 +1615,7 @@ pub(crate) fn eval_plan_in(
     // `collect` IS full consumption — the exhaustive guarantee holds here by
     // construction, whatever the surrounding query's shape.
     let saved_exhaustive = ctx.exhaustive.replace(true);
-    let rows = eval_plan_iter(ctx, index, named_filter, plan).collect();
+    let rows = crate::guard::collect_held(eval_plan_iter(ctx, index, named_filter, plan));
     ctx.limit_hint.set(saved);
     ctx.exhaustive.set(saved_exhaustive);
     rows
@@ -1510,7 +1652,7 @@ pub(crate) fn eval_plan_iter<'q>(
             }
             // Under a small demand bound, probe the join pattern-by-pattern
             // through the index instead of scanning every pattern once.
-            if inlj_hint(ctx).is_some() && patterns.len() >= 2 {
+            if ctx.rete.index64().is_none() && inlj_hint(ctx).is_some() && patterns.len() >= 2 {
                 return match ProbeJoin::new(ctx, index, patterns) {
                     Some(pj) => Box::new(pj),
                     None => Box::new(std::iter::empty()),
@@ -1521,10 +1663,27 @@ pub(crate) fn eval_plan_iter<'q>(
         Plan::Path(subj, spec, obj) => Box::new(eval_path(ctx, index, subj, spec, obj).into_iter()),
         Plan::Values(vars, rows) => Box::new(values_rows(ctx, vars, rows).into_iter()),
         Plan::Filter(expr, inner) => {
+            if let Some(rows) =
+                super::spatial_query::filter_pushdown(ctx, index, named_filter, expr, inner)
+            {
+                return rows;
+            }
             // A required CONTAINS over a text-indexed graph: bound the scan
             // through the TEXT_INDEX instead of streaming every literal (the
             // difference between seconds and never on a remote label scan).
             if let Some(rows) = text_contains_pushdown(ctx, index, named_filter, expr, inner) {
+                return rows;
+            }
+            // `<< <s> <p> ?o >> <q> ?x`: the quoted triples that start with
+            // `<s> <p>` are one run of ids, looked up once, instead of every
+            // `<q>` triple read and filtered.
+            if let Some(rows) = quoted_prefix_pushdown(ctx, index, named_filter, expr, inner) {
+                return rows;
+            }
+            // `(?s, <bound_p>, ?v)` + `FILTER(?v > C)` / `>=` / `<` / `<=` / `=`:
+            // prune `VALUES_LEAVES` value zone maps and stream only matching
+            // `VALUES_DATA` blocks (`--typed-values`, `P_VALUES`).
+            if let Some(rows) = typed_values_pushdown(ctx, index, named_filter, expr, inner) {
                 return rows;
             }
             scan_filter(ctx, index, named_filter, expr, inner)
@@ -1621,9 +1780,7 @@ pub(crate) fn eval_plan_iter<'q>(
             Box::new(
                 eval_plan_iter(ctx, index, named_filter, inner).map(move |mut row| {
                     if let Some(slot) = slot {
-                        row[slot] = expr
-                            .value_in(ctx, index, &row, &mut cache)
-                            .map(|v| ctx.resolver.canon_term(&v));
+                        row[slot] = expr.val_in(ctx, index, &row, &mut cache);
                     }
                     row
                 }),
@@ -1646,9 +1803,34 @@ pub(crate) fn eval_plan_iter<'q>(
         Plan::DistinctUnion { vars, sources } => {
             super::distinct_union::iter(ctx, index, vars, sources)
         }
+        Plan::TextQuery(spec) => super::text_query::iter(ctx, index, spec, None),
+        Plan::VectorQuery(spec) => super::vector_query::iter(ctx, index, spec, None),
+        Plan::SpatialQuery(spec) => super::spatial_query::iter(ctx, index, spec, None),
         Plan::Join(l, r) => {
             if ctx.shard.builds(node) {
                 return shared_hash_join(ctx, index, named_filter, node, l, r, false, None);
+            }
+            // `l ⋈ text:query` with the subject bound by `l`: a membership test
+            // against the index, not the whole hit list.
+            if let Plan::TextQuery(spec) = &**r {
+                if let Some(rows) = super::text_query::join_bound(ctx, index, named_filter, l, spec)
+                {
+                    return rows;
+                }
+            }
+            if let Plan::VectorQuery(spec) = &**r {
+                if let Some(rows) =
+                    super::vector_query::join_bound(ctx, index, named_filter, l, spec)
+                {
+                    return rows;
+                }
+            }
+            if let Plan::SpatialQuery(spec) = &**r {
+                if let Some(rows) =
+                    super::spatial_query::join_bound(ctx, index, named_filter, l, spec)
+                {
+                    return rows;
+                }
             }
             // VALUES-driven pushdown: substitute few ground rows into the BGP
             // scan instead of scanning the whole pattern and hash-joining.
@@ -1858,7 +2040,9 @@ fn graph_bound_join<'q>(
                 rows_in_bound_graph(ctx, nf, &lrow, slot, inner, &lcert)
             } else {
                 everywhere
-                    .get_or_insert_with(|| eval_plan_iter(ctx, index, nf, r).collect())
+                    .get_or_insert_with(|| {
+                        crate::guard::collect_held(eval_plan_iter(ctx, index, nf, r))
+                    })
                     .iter()
                     .filter_map(|rrow| merge_rows(&lrow, rrow))
                     .collect()
@@ -1959,6 +2143,273 @@ fn scan_filter<'q>(
     )
 }
 
+const VALUES_JOIN_SEED_CAP: usize = 16_384;
+
+fn expr_is_const_only(e: &FExpr) -> bool {
+    match e {
+        FExpr::Const(_) => true,
+        FExpr::Var(_) | FExpr::Bound(_) | FExpr::Exists(_) => false,
+        FExpr::Not(a) => expr_is_const_only(a),
+        FExpr::Arith(_, l, r)
+        | FExpr::Compare(_, l, r)
+        | FExpr::SameTerm(l, r)
+        | FExpr::And(l, r)
+        | FExpr::Or(l, r) => expr_is_const_only(l) && expr_is_const_only(r),
+        FExpr::If(c, t, el) => {
+            expr_is_const_only(c) && expr_is_const_only(t) && expr_is_const_only(el)
+        }
+        FExpr::In(x, list) => expr_is_const_only(x) && list.iter().all(expr_is_const_only),
+        FExpr::Func(f, args) => {
+            // Exclude non-deterministic / row-sensitive 0-arg functions (`RAND`, `UUID`, `STRUUID`, `BNODE`).
+            !args.is_empty()
+                && !matches!(f, super::Builtin::BNode)
+                && args.iter().all(expr_is_const_only)
+        }
+        FExpr::Coalesce(args) => args.iter().all(expr_is_const_only),
+    }
+}
+
+fn flip_compare_op(op: super::Op) -> super::Op {
+    use super::Op;
+    match op {
+        Op::Eq => Op::Eq,
+        Op::Ne => Op::Ne,
+        Op::Lt => Op::Gt,
+        Op::Le => Op::Ge,
+        Op::Gt => Op::Lt,
+        Op::Ge => Op::Le,
+    }
+}
+
+fn collect_required_value_bounds(
+    ctx: &Ctx,
+    expr: &FExpr,
+    empty_row: &Row,
+    out: &mut std::collections::HashMap<String, Vec<crate::typed_values::ValueBound>>,
+) {
+    match expr {
+        FExpr::And(l, r) => {
+            collect_required_value_bounds(ctx, l, empty_row, out);
+            collect_required_value_bounds(ctx, r, empty_row, out);
+        }
+        FExpr::Compare(op, l, r) => {
+            if let FExpr::Var(v) = l.as_ref() {
+                if expr_is_const_only(r) {
+                    if let Some(c_str) = r.value(ctx, empty_row) {
+                        let cl = super::value::classify(&c_str);
+                        if let Some(vb) = crate::typed_values::ValueBound::from_class(*op, &cl) {
+                            out.entry(v.clone()).or_default().push(vb);
+                        }
+                    }
+                }
+            } else if let FExpr::Var(v) = r.as_ref() {
+                if expr_is_const_only(l) {
+                    if let Some(c_str) = l.value(ctx, empty_row) {
+                        let cl = super::value::classify(&c_str);
+                        if let Some(vb) =
+                            crate::typed_values::ValueBound::from_class(flip_compare_op(*op), &cl)
+                        {
+                            out.entry(v.clone()).or_default().push(vb);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Push required numeric, temporal, or boolean range comparisons (`=`, `<`,
+/// `<=`, `>`, `>=`) on `(?s, <bound_p>, ?v)` into `P_VALUES` zone maps
+/// (`VALUES_LEAVES` -> `VALUES_DATA`), pruning non-matching 16 KiB value tiles
+/// and avoiding full `POS` + `DICT_DATA` string scans.
+fn typed_values_pushdown<'q>(
+    ctx: &'q Ctx<'q>,
+    index: &'q GraphIndex,
+    nf: Option<&'q [String]>,
+    expr: &'q FExpr,
+    inner: &'q Plan,
+) -> Option<RowIter<'q>> {
+    let tv = ctx.rete.typed_values()?;
+    if ctx.rete.delta_adds() || !std::ptr::eq(index, ctx.rete.default_index()) {
+        return None;
+    }
+
+    if let Plan::Union(l, r) = inner {
+        let left = typed_values_pushdown(ctx, index, nf, expr, l);
+        let right = typed_values_pushdown(ctx, index, nf, expr, r);
+        if left.is_none() && right.is_none() {
+            return None;
+        }
+        let left = left.unwrap_or_else(|| scan_filter(ctx, index, nf, expr, l));
+        let right = right.unwrap_or_else(|| scan_filter(ctx, index, nf, expr, r));
+        return Some(Box::new(left.chain(right)));
+    }
+
+    // Unwrap stacked `Plan::Filter` nodes onto a single `Plan::Bgp`.
+    let mut filters: Vec<&'q FExpr> = vec![expr];
+    let mut cur = inner;
+    while let Plan::Filter(sub_e, sub_inner) = cur {
+        filters.push(sub_e);
+        cur = sub_inner;
+    }
+    let Plan::Bgp(patterns) = cur else {
+        return None;
+    };
+    if patterns.is_empty() {
+        return None;
+    }
+    let bgp_node = cur as *const Plan as usize;
+    if ctx.shard.skips(bgp_node) {
+        return Some(Box::new(std::iter::empty()));
+    }
+
+    let empty_row = ctx.slots.empty_row();
+    let mut var_bounds: std::collections::HashMap<String, Vec<crate::typed_values::ValueBound>> =
+        std::collections::HashMap::new();
+    for f in &filters {
+        collect_required_value_bounds(ctx, f, &empty_row, &mut var_bounds);
+    }
+    if var_bounds.is_empty() {
+        return None;
+    }
+
+    // Pick a triple pattern `(?s, <bound_p>, ?v)` where `?v` has range bounds
+    // and `<bound_p>` is covered cleanly by `P_VALUES` (no Opaque literals and
+    // at least one tile of the queried ValueFamily).
+    let dict = ctx.rete.dictionary();
+    let mut chosen: Option<(usize, &str, u32, &str, &[crate::typed_values::ValueBound])> = None;
+    for (pi, pat) in patterns.iter().enumerate() {
+        let (PatternTerm::Var(s_var), PatternTerm::Const(p_iri), PatternTerm::Var(o_var)) =
+            (&pat.s, &pat.p, &pat.o)
+        else {
+            continue;
+        };
+        let Some(bounds) = var_bounds.get(o_var).filter(|b| !b.is_empty()) else {
+            continue;
+        };
+        let Some(pred_id) = dict.predicate_id(p_iri) else {
+            // Unknown predicate IRI -> whole BGP is empty!
+            if let Some(part) = ctx.shard.part_for(bgp_node) {
+                let _ = ctx.shard.applied_rows(part, 0);
+            }
+            return Some(Box::new(std::iter::empty()));
+        };
+        if tv.predicate_has_opaque(pred_id) {
+            continue;
+        }
+        let fam = bounds[0].family();
+        if bounds.iter().any(|b| b.family() != fam) {
+            // Contradictory value families in conjunction (e.g. `?v > 5 && ?v = true`).
+            if let Some(part) = ctx.shard.part_for(bgp_node) {
+                let _ = ctx.shard.applied_rows(part, 0);
+            }
+            return Some(Box::new(std::iter::empty()));
+        }
+        let zms = tv.predicate_zone_maps(pred_id).ok()?;
+        if !zms.iter().any(|z| z.family == fam) {
+            // Predicate has no values of this family (e.g. `FILTER(?label > 50)` on
+            // a string predicate): decline pushdown so `scan_filter` records type-error
+            // diagnostic warnings when appropriate.
+            continue;
+        }
+        chosen = Some((
+            pi,
+            s_var.as_str(),
+            pred_id,
+            o_var.as_str(),
+            bounds.as_slice(),
+        ));
+        break;
+    }
+
+    let (pat_idx, s_var, pred_id, o_var, bounds) = chosen?;
+
+    // Under `par_agg`'s measuring pass, report 1 small unit so `par_agg` avoids
+    // spawning worker threads for an already-pruned range scan.
+    if let Some(part) = ctx.shard.part_for(bgp_node) {
+        if ctx.shard.measuring() {
+            let _ = ctx.shard.applied(part, 0, 1);
+            return Some(Box::new(std::iter::empty()));
+        }
+    }
+
+    let mut pairs = tv.scan_predicate_bounds(pred_id, bounds).ok()?;
+    if patterns.len() >= 2 && pairs.len() > VALUES_JOIN_SEED_CAP {
+        // Unselective range on a multi-pattern join: let standard BGP join order run.
+        return None;
+    }
+
+    if let Some(part) = ctx.shard.part_for(bgp_node) {
+        let (r0, r1) = ctx.shard.applied_rows(part, pairs.len());
+        pairs = pairs[r0..r1].to_vec();
+    }
+
+    let s_slot = ctx.slots.slot(s_var);
+    let o_slot = ctx.slots.slot(o_var);
+    let same_var = s_var == o_var;
+
+    let seed_rows: Vec<Row> = pairs
+        .into_iter()
+        .filter_map(|(sid, oid)| {
+            let s_node = tv.subject_to_node(sid);
+            let o_node = tv.object_to_node(oid);
+            if same_var && s_node != o_node {
+                return None;
+            }
+            let mut r = ctx.slots.empty_row();
+            if let Some(ss) = s_slot {
+                r[ss] = Some(crate::row::Val::Id(s_node as i64));
+            }
+            if let Some(os) = o_slot {
+                r[os] = Some(crate::row::Val::Id(o_node as i64));
+            }
+            Some(r)
+        })
+        .collect();
+
+    if patterns.len() == 1 {
+        let mut cache = ExistsCache::new();
+        return Some(Box::new(seed_rows.into_iter().filter(move |row| {
+            filters
+                .iter()
+                .all(|f| f.boolean(ctx, index, row, &mut cache))
+        })));
+    }
+
+    // Multi-pattern BGP: probe the remaining patterns from the range-filtered
+    // `(s, o)` seed rows directly in integer ID space via `ProbePlan`.
+    let rest: Vec<TriplePattern> = patterns
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != pat_idx)
+        .map(|(_, p)| p.clone())
+        .collect();
+    let mut seed_mask = vec![false; ctx.slots.len()];
+    if let Some(ss) = s_slot {
+        seed_mask[ss] = true;
+    }
+    if let Some(os) = o_slot {
+        seed_mask[os] = true;
+    }
+    let Some(probe_plan) = ProbePlan::new(ctx, index, &rest, &seed_mask) else {
+        return Some(Box::new(std::iter::empty()));
+    };
+    let probe_plan = std::sync::Arc::new(probe_plan);
+    let windowed =
+        crate::bgp::plan_windowed(ctx, index, &probe_plan, Box::new(seed_rows.into_iter()));
+    let mut cache = ExistsCache::new();
+    Some(Box::new(
+        windowed
+            .flat_map(move |seed| ProbeJoin::from_plan(ctx, index, &probe_plan, seed))
+            .filter(move |row| {
+                filters
+                    .iter()
+                    .all(|f| f.boolean(ctx, index, row, &mut cache))
+            }),
+    ))
+}
+
 /// `GRAPH ?var { inner }` over the named graphs at `ordinals` (ascending): the
 /// whole walk is `0..named_graph_count()`; the CONTAINS pushdown passes only
 /// the graphs that can hold a matching subject. Each visited graph yields
@@ -2042,17 +2493,24 @@ fn graph_var_walk<'q>(
 /// token so joins compare ids where the term is local. Variables without a
 /// slot (never mentioned outside) are dropped.
 /// One call of a `SERVICE` block: `query` sent to `endpoint` (an IRI, no angle
-/// brackets) through the host's client, the solutions as slot rows.
+/// brackets), the solutions as slot rows. An IRI that is a `.rete` file is
+/// opened and the block evaluated against it (`service_file`); any other IRI
+/// goes through the host's client.
 fn call_service(ctx: &Ctx, endpoint: &str, query: &str) -> Result<Vec<Row>, String> {
-    match ctx.rete.service_client() {
-        Some(client) => client
-            .query(endpoint, query)
-            .map(|bindings| bindings_to_rows(ctx, bindings)),
-        None => Err(format!(
-            "{endpoint}: no SERVICE client attached to this file handle \
-             (the host must provide one; the CLI and browser clients do)"
-        )),
-    }
+    let bindings = match super::service_file::resolve(ctx, endpoint) {
+        super::service_file::Target::File(remote) => {
+            super::service_file::run_block(&remote, endpoint, query)
+        }
+        super::service_file::Target::Failed(e) => Err(e),
+        super::service_file::Target::Endpoint => match ctx.rete.service_client() {
+            Some(client) => client.query(endpoint, query),
+            None => Err(format!(
+                "{endpoint}: no SERVICE client attached to this file handle \
+                 (the host must provide one; the CLI and browser clients do)"
+            )),
+        },
+    };
+    bindings.map(|b| bindings_to_rows(ctx, b))
 }
 
 /// `l ⋈ SERVICE ?e { … }` (or `l OPTIONAL { SERVICE ?e { … } }`): the left
@@ -2139,7 +2597,7 @@ fn service_var_join<'q>(
     Box::new(out.into_iter())
 }
 
-fn bindings_to_rows(ctx: &Ctx, bindings: Vec<Binding>) -> Vec<Row> {
+pub(super) fn bindings_to_rows(ctx: &Ctx, bindings: Vec<Binding>) -> Vec<Row> {
     bindings
         .into_iter()
         .map(|b| {
@@ -2352,8 +2810,10 @@ fn text_contains_pushdown<'q>(
     expr: &'q FExpr,
     inner: &'q Plan,
 ) -> Option<RowIter<'q>> {
-    // A header read: a file without a text index never gets further.
-    if !ctx.rete.has_text_index() {
+    // A header read: a file without a text index never gets further. Nor
+    // does one with local edits that add quads: the index does not hold
+    // their literals.
+    if !ctx.rete.has_text_index() || ctx.rete.delta_adds() {
         return None;
     }
     let mut needles: Vec<Needle> = Vec::new();
@@ -2450,9 +2910,41 @@ fn contains_candidates(
         {
             continue;
         }
-        let pieces: Vec<String> = crate::text_index::tokenize(needle).collect();
+        let pieces: Vec<String> =
+            crate::text_index2::analyze(needle, scope.is_postings() && scope.fold_accents);
         if pieces.is_empty() {
             continue; // nothing indexable in the needle — no pruning power
+        }
+        if ti.is_postings() {
+            // The postings index names literals, not subjects: the literals
+            // that hold every piece, then their subjects in this graph through
+            // the object-leading permutation. With no single graph to read
+            // subjects from (a walk over every named graph) it declines.
+            let Some(ix) = index else { continue };
+            let pred_id = match pred {
+                PatternTerm::Const(p) => match ctx.rete.dictionary().predicate_id(p) {
+                    Some(id) => Some(id),
+                    None => {
+                        // The predicate is in no triple: no subject can match.
+                        match &mut seed {
+                            None => seed = Some((sv, BTreeSet::new())),
+                            Some((v, acc)) if *v == sv => acc.clear(),
+                            Some(_) => {}
+                        }
+                        continue;
+                    }
+                },
+                PatternTerm::Var(_) => None,
+            };
+            let Some(cands) = postings_candidates(ti, ix, &pieces, pred_id) else {
+                continue;
+            };
+            match &mut seed {
+                None => seed = Some((sv, cands)),
+                Some((v, acc)) if *v == sv => *acc = acc.intersection(&cands).copied().collect(),
+                Some(_) => {}
+            }
+            continue;
         }
         let mut cands: Option<BTreeSet<u32>> = None;
         let mut usable = true;
@@ -2478,6 +2970,54 @@ fn contains_candidates(
         }
     }
     seed
+}
+
+/// The subjects of the literals that hold every `piece` as part of a word, from
+/// a postings index: the literals first (one property's run when `pred` is
+/// known), then each literal's subjects in `index`. `None` when a piece is not
+/// selective (too many words contain it) or the literals or subjects outgrow
+/// what probing is worth.
+fn postings_candidates(
+    ti: &crate::text_index::TextIndex,
+    index: &GraphIndex,
+    pieces: &[String],
+    pred: Option<u32>,
+) -> Option<std::collections::BTreeSet<u32>> {
+    use std::collections::BTreeSet;
+    let mut lits: Option<BTreeSet<(u32, u32)>> = None;
+    for piece in pieces {
+        let hits = ti.lit_hits_substring(piece, crate::text_index::SUBSTRING_TOKEN_CAP, pred)?;
+        if crate::guard::rows_held(hits.len()) {
+            return None;
+        }
+        let set: BTreeSet<(u32, u32)> = hits.iter().map(|h| (h.p, h.o)).collect();
+        lits = Some(match lits {
+            None => set,
+            Some(acc) => acc.intersection(&set).copied().collect(),
+        });
+    }
+    let lits: Vec<(u32, u32)> = lits.unwrap_or_default().into_iter().collect();
+    if lits.len() > TEXT_PUSHDOWN_MAX_CANDIDATES {
+        return None;
+    }
+    let mut subjects = BTreeSet::new();
+    for chunk in lits.chunks(SEED_STEP_ROWS) {
+        if crate::guard::check() {
+            return None;
+        }
+        let pats: Vec<crate::index::Pattern> = chunk
+            .iter()
+            .map(|&(p, o)| (None, Some(p), Some(o)))
+            .collect();
+        index.prefetch_probe_tiles(&pats);
+        for &(p, o) in chunk {
+            subjects.extend(index.scan_iter((None, Some(p), Some(o))).map(|t| t.0));
+            if subjects.len() > TEXT_PUSHDOWN_MAX_CANDIDATES {
+                return None;
+            }
+        }
+    }
+    Some(subjects)
 }
 
 /// Candidate subjects seeded per step of [`seeded_pushdown`] once past the
@@ -2748,7 +3288,7 @@ pub(super) fn expr_has_exists(e: &FExpr) -> bool {
 /// object). Decided from the header alone, so a declined pushdown never faults
 /// the token table; the predicates the scope covers are checked per pattern,
 /// by the caller.
-fn text_index_covers(ctx: &Ctx, index: &GraphIndex) -> bool {
+pub(super) fn text_index_covers(ctx: &Ctx, index: &GraphIndex) -> bool {
     std::ptr::eq(index, ctx.rete.default_index())
         || ctx.rete.header().text_index_covers_named_graphs()
 }
@@ -2816,6 +3356,141 @@ fn inject_contains_seed(plan: &Plan, sv: &str, values: &Plan) -> Option<Plan> {
         }
         _ => None,
     }
+}
+
+/// The conjuncts of a filter condition.
+fn conjuncts<'e>(e: &'e FExpr, out: &mut Vec<&'e FExpr>) {
+    match e {
+        FExpr::And(a, b) => {
+            conjuncts(a, out);
+            conjuncts(b, out);
+        }
+        other => out.push(other),
+    }
+}
+
+/// `sameTerm(SUBJECT(?v), <const>)` (or `PREDICATE`): the variable, which part
+/// of the triple, and the constant.
+fn quoted_part(e: &FExpr) -> Option<(&str, Builtin, &str)> {
+    let FExpr::SameTerm(a, b) = e else {
+        return None;
+    };
+    let (acc, c) = match (&**a, &**b) {
+        (acc @ FExpr::Func(..), FExpr::Const(c)) | (FExpr::Const(c), acc @ FExpr::Func(..)) => {
+            (acc, c)
+        }
+        _ => return None,
+    };
+    match acc {
+        FExpr::Func(f @ (Builtin::Subject | Builtin::Predicate), args) if args.len() == 1 => {
+            match &args[0] {
+                FExpr::Var(v) => Some((v, *f, c)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `plan` with the first required-spine BGP that mentions `v` joined to `values`
+/// (through the `BIND`s and filters around it): the seed lands where the
+/// candidates constrain a scan.
+fn inject_values(plan: &Plan, v: &str, values: &Plan) -> Option<Plan> {
+    let mentions = |t: &PatternTerm| matches!(t, PatternTerm::Var(x) if x == v);
+    match plan {
+        Plan::Bgp(patterns) => patterns
+            .iter()
+            .any(|p| mentions(&p.s) || mentions(&p.o))
+            .then(|| Plan::Join(Box::new(values.clone()), Box::new(plan.clone()))),
+        Plan::Extend(x, e, inner) => inject_values(inner, v, values)
+            .map(|ni| Plan::Extend(x.clone(), e.clone(), Box::new(ni))),
+        Plan::Filter(e, inner) => {
+            inject_values(inner, v, values).map(|ni| Plan::Filter(e.clone(), Box::new(ni)))
+        }
+        _ => None,
+    }
+}
+
+/// The BGP [`inject_values`] would seed.
+fn seeded_bgp<'p>(plan: &'p Plan, v: &str) -> Option<&'p [TriplePattern]> {
+    let mentions = |t: &PatternTerm| matches!(t, PatternTerm::Var(x) if x == v);
+    match plan {
+        Plan::Bgp(patterns) => patterns
+            .iter()
+            .any(|p| mentions(&p.s) || mentions(&p.o))
+            .then_some(patterns.as_slice()),
+        Plan::Extend(_, _, inner) | Plan::Filter(_, inner) => seeded_bgp(inner, v),
+        _ => None,
+    }
+}
+
+/// `FILTER(sameTerm(SUBJECT(?qt), <s>) && sameTerm(PREDICATE(?qt), <p>) …)` over
+/// a BGP that scans `?qt`: that is what `<< <s> <p> ?o >> <q> ?x` lowers to, and
+/// so does the SPARQL 1.2 reifier `?r rdf:reifies <<( <s> <p> ?o )>>`. Read as
+/// written, the scan returns every `<q>` triple (or every `rdf:reifies` one) to
+/// throw most of them away: 1.9 s at 2 million annotations, minutes at 532
+/// million.
+///
+/// A quoted triple's token is `<<` + s + ` ` + p + ` ` + o + `>>`, and quoted
+/// triples sort by token, so those that start with `<<s p ` are one run of ids
+/// in each section of the dictionary ([`crate::Dictionary::quoted_triples_with_prefix`]).
+/// They are found in a few chunk reads and joined to the BGP as a `VALUES`,
+/// which the join probes one by one. The filter then runs on the rows as
+/// before, so a candidate that does not match costs nothing but its probe.
+///
+/// `None` (the plan as written) when the filter has no constant subject, the
+/// dictionary cannot say (an edit overlay, a chunk it cannot read), or the
+/// candidates are not few enough, next to what the BGP scans, to be probed.
+fn quoted_prefix_pushdown<'q>(
+    ctx: &'q Ctx<'q>,
+    index: &'q GraphIndex,
+    nf: Option<&'q [String]>,
+    expr: &'q FExpr,
+    inner: &'q Plan,
+) -> Option<RowIter<'q>> {
+    let mut parts = Vec::new();
+    conjuncts(expr, &mut parts);
+    let mut found: Option<(&str, &str, Option<&str>)> = None;
+    for c in &parts {
+        let Some((v, which, constant)) = quoted_part(c) else {
+            continue;
+        };
+        if constant.starts_with("<<") && !constant.ends_with(">>") {
+            continue;
+        }
+        let entry = found.get_or_insert((v, "", None));
+        if entry.0 != v {
+            continue;
+        }
+        match which {
+            Builtin::Subject => entry.1 = constant,
+            _ => entry.2 = Some(constant),
+        }
+    }
+    let (qt, subject, predicate) = found?;
+    let iri = |t: &str| t.starts_with('<') && !t.starts_with("<<");
+    if ctx.shard.active() || !iri(subject) || predicate.is_some_and(|p| !iri(p)) {
+        return None;
+    }
+    let patterns = seeded_bgp(inner, qt)?;
+    // A scan this small is cheaper than the lookups.
+    let budget = crate::bgp::bgp_total_estimate(ctx, index, patterns)
+        .and_then(crate::bgp::probe_row_budget)?;
+    let prefix = match predicate {
+        Some(p) => format!("<<{subject} {p} "),
+        None => format!("<<{subject} "),
+    };
+    let dict = ctx.rete.dictionary();
+    let nodes = dict.quoted_triples_with_prefix(&prefix, budget.min(1 << 16))?;
+    let rows: Vec<Vec<Option<String>>> = nodes
+        .iter()
+        .filter_map(|&n| dict.node_term(n))
+        .map(|t| vec![Some(t)])
+        .collect();
+    let values = Plan::Values(vec![qt.to_string()], rows);
+    let seeded = inject_values(inner, qt, &values)?;
+    let rows: Vec<Row> = crate::guard::collect_held(scan_filter(ctx, index, nf, expr, &seeded));
+    Some(Box::new(rows.into_iter()))
 }
 
 fn values_pushdown(ctx: &Ctx, index: &GraphIndex, l: &Plan, r: &Plan) -> Option<Vec<Row>> {
@@ -2934,6 +3609,9 @@ fn union_pushdown<'q>(
         }
     }
     if !fat {
+        return None;
+    }
+    if ctx.rete.index64().is_some() {
         return None;
     }
     let budget = budget.min(UNION_PUSH_MAX_ROWS);
@@ -3093,7 +3771,7 @@ fn minus_iter<'q>(
             );
         }
     }
-    let right: Vec<Row> = eval_plan_iter(ctx, index, nf, r).collect();
+    let right: Vec<Row> = crate::guard::collect_held(eval_plan_iter(ctx, index, nf, r));
     match MinusRight::build(ctx, l, right) {
         None => eval_plan_iter(ctx, index, nf, l),
         Some(m) => Box::new(eval_plan_iter(ctx, index, nf, l).filter(move |lb| !m.eliminates(lb))),
@@ -3146,7 +3824,9 @@ impl JoinTable {
         for (i, row) in right.iter().enumerate() {
             // Building the hash table allocates without producing a row: a query
             // under a memory ceiling ([`crate::guard`]) stops here too.
-            crate::guard::check();
+            if crate::guard::check() {
+                break;
+            }
             match jv
                 .iter()
                 .map(|&s| row[s].clone())
@@ -3337,6 +4017,18 @@ fn join_iter<'q>(
     {
         return service_var_join(ctx, index, nf, l, var, *silent, query, optional, cond);
     }
+    // `outer ⋈ SERVICE <file> { … }`: the outer rows pushed into the file as
+    // bound lookups, or the block evaluated whole (see `service_file`).
+    if matches!(r, Plan::Service { .. }) {
+        match super::service_file::join(ctx, index, nf, l, r, optional, cond) {
+            Ok(rows) => return rows,
+            Err(pulled) => left_pulled = pulled,
+        }
+    } else if !optional && matches!(l, Plan::Service { .. }) {
+        if let Ok(rows) = super::service_file::join(ctx, index, nf, r, l, false, cond) {
+            return rows;
+        }
+    }
     // `l ⋈ GRAPH ?g { … }` with `?g` bound on the left: a lookup of that graph
     // per left row, never a walk of every graph.
     if let Plan::Graph(GraphTarget::Var(gv), inner) = r {
@@ -3347,13 +4039,14 @@ fn join_iter<'q>(
         }
     }
     if let Plan::Bgp(patterns) = r {
-        if !patterns.is_empty() {
+        if !patterns.is_empty() && ctx.rete.index64().is_none() {
             let lcert = certain_bound(ctx, l, ctx.slots.len());
             let shares = shares_certain_var(ctx, patterns, &lcert);
             let mut probe = inlj_hint(ctx).is_some()
                 || (shares
-                    && crate::bgp::bgp_min_estimate(ctx, index, patterns)
-                        .is_none_or(|n| n >= crate::bgp::FAT_SCAN_ROWS));
+                    && (matches!(l, Plan::VectorQuery(_) | Plan::SpatialQuery(_))
+                        || crate::bgp::bgp_min_estimate(ctx, index, patterns)
+                            .is_none_or(|n| n >= crate::bgp::FAT_SCAN_ROWS)));
             let mut small_left: Option<Vec<Row>> = None;
             if !probe && shares {
                 // The budget is set by what evaluating the BGP whole would read:
@@ -3394,7 +4087,8 @@ fn join_iter<'q>(
                         let left: RowIter<'q> = if let Some(rows) = small_left {
                             Box::new(rows.into_iter())
                         } else if inlj_hint(ctx).is_none() {
-                            let rows: Vec<Row> = eval_plan_iter(ctx, index, nf, l).collect();
+                            let rows: Vec<Row> =
+                                crate::guard::collect_held(eval_plan_iter(ctx, index, nf, l));
                             Box::new(rows.into_iter())
                         } else {
                             eval_plan_iter(ctx, index, nf, l)
@@ -3424,6 +4118,18 @@ fn join_iter<'q>(
                     None => Box::new(std::iter::empty()),
                 };
             }
+        }
+    }
+    // A right side that is BGPs, joins and OPTIONALs, seeded by the rows of a
+    // small left side: a variable only some left rows bind, or an OPTIONAL
+    // inside the right side, do not make it a whole scan (see `seeded`).
+    if left_pulled.is_none()
+        && matches!(r, Plan::Bgp(_) | Plan::Join(..) | Plan::LeftJoin(..))
+        && !ctx.shard.active()
+    {
+        match super::seeded::join(ctx, index, nf, l, r, optional, cond) {
+            Ok(rows) => return rows,
+            Err(pulled) => left_pulled = pulled,
         }
     }
     // An entailed atom (OWL 2 QL) joined with a side that certainly binds all
@@ -3473,7 +4179,7 @@ fn join_iter<'q>(
     }
     // Build the right side first: an empty build side short-circuits without
     // ever constructing (or scanning) the left side.
-    let right: Vec<Row> = eval_plan_iter(ctx, index, nf, r).collect();
+    let right: Vec<Row> = crate::guard::collect_held(eval_plan_iter(ctx, index, nf, r));
     let left = move || left_pulled.unwrap_or_else(|| eval_plan_iter(ctx, index, nf, l));
     if right.is_empty() {
         return if optional {

@@ -9,8 +9,9 @@
  * comes from one of two places. For the sheets whose photograph could be read,
  * every name sits where he put it: the positions under lombardi-src/positions/
  * were traced off the MoMA photographs (scripts/lombardi_trace.py) and the
- * photograph lies behind the redrawing. For the rest the placement is a force
- * layout, with two things carrying his hand across: arcs are drawn as CIRCULAR
+ * photograph lies behind the redrawing. 37 more have an arrangement in his
+ * style (lombardi-src/arranged/): generated, not his placement, no photograph.
+ * For the rest the placement is a force layout, with two things carrying his hand across: arcs are drawn as CIRCULAR
  * ARCS (never straight lines), and the year markers are pinned along the bottom
  * in date order, the timeline he ruled across the foot of so many sheets.
  */
@@ -274,7 +275,7 @@ let PAPER = PAPER0;   // the colour of the sheet that is open
 /* The colour of a drawing's own paper: the median of its photograph where there
  * is one (his sketchbook pages are a cooler cream than the big sheets), else the
  * page's default. */
-const paperOf = (w) => (w && (TRACED[localName(w.w)] || {}).c) || PAPER0;
+const paperOf = (w) => (w && (placedOf(localName(w.w)) || {}).c) || PAPER0;
 
 /* Paper, not a flat fill: a tile of drawing-paper tooth (fine fibre lit from one
  * side) with a slow mottling over it, in greys near white so that it can be
@@ -320,19 +321,89 @@ function wrapName(label, width, maxLines) {
   return lines;
 }
 
+/* Where he breaks a name, read off the 934 names traced on 14 sheets
+ * (scripts/lombardi_trace.py lines; web/lombardi-src/positions/*.json "lines"):
+ *  - a company in its circle: a word to a line (271 of 389 with two or more
+ *    words); a link word (of, de, y, &) stays at the end of the line before it
+ *    ("Bank of / America"); a trailing "- place -" stays whole on the last
+ *    line (129 of 136);
+ *  - a person of two words: two lines, the last word below (209 of 224);
+ *    three words or more: the last word still alone, the rest above; a particle
+ *    (de, van, bin, al-) and Jr./Sr. go with the surname;
+ *  - what follows the name (dir IAEC, chmn FDIC, US amb, ex-CIA) is a line of
+ *    its own;
+ *  - a note is wrapped at about 24 characters. */
+const LINK_WORDS = new Set(["of", "de", "del", "der", "di", "da", "do", "dos", "la", "le", "el", "du", "des",
+  "von", "van", "bin", "ibn", "al", "y", "&", "and", "the", "e", "for"]);
+const ROYAL_WORDS = new Set(["Sir", "Lord", "Prince", "King", "Sheik", "Sheikh"]);
+const isLinkWord = (w) => LINK_WORDS.has(w.toLowerCase().replace(/\.$/, "")) || /^al-/i.test(w);
+// the first word of what follows a person's name: lower-case or a bare acronym
+const startsAside = (w) => (/^[a-z]/.test(w) && !isLinkWord(w)) || /^[A-Z]{2,}\/?\d*$/.test(w);
+
+function ringLines(words) {
+  const out = [];
+  for (const w of words) {
+    if (out.length && (isLinkWord(w) && !/^(al|the|la|le|el)$/i.test(w) || /^(Co|Est|Ins)\.?$/.test(w))) out[out.length - 1] += " " + w;
+    else out.push(w);
+  }
+  return out;
+}
+
+function personLines(words) {
+  let k = words.length;
+  for (let i = 2; i < words.length; i++) if (startsAside(words[i])) { k = i; break; }
+  const name = words.slice(0, k), aside = words.slice(k);
+  const out = [];
+  if (name.length < 2) out.push(...name);
+  else {
+    let last = name.length - 1;
+    if (/^(Jr|Sr)\.?$/.test(name[last]) && last > 1) last--;
+    while (last > 1 && isLinkWord(name[last - 1])) last--;
+    const head = name.slice(0, last);
+    if (head.length === 2 && ROYAL_WORDS.has(head[0])) out.push(head[0], head[1]);
+    else out.push(head.join(" "));
+    out.push(name.slice(last).join(" "));
+  }
+  if (aside.length) out.push(...wrapName(aside.join(" "), 17, 2));
+  return out;
+}
+
+/* The lines of a name, by the rule above; at most `maxLines` (the closest two
+ * neighbours are joined until it fits). */
+function breakName(label, kind, maxLines) {
+  let words = String(label).trim().split(/\s+/), tail = [];
+  const j = words.length > 3 && words[words.length - 1] === "-" ? words.lastIndexOf("-", words.length - 2) : -1;
+  if (j > 0) { tail = [words.slice(j).join(" ")]; words = words.slice(0, j); }
+  let lines;
+  if (kind === "note") lines = wrapName(words.join(" "), 24, 99);
+  else if (kind === "ring") lines = ringLines(words);
+  else lines = personLines(words);
+  lines = lines.concat(tail);
+  while (lines.length > maxLines) {
+    let at = 0, best = 1e9;
+    for (let i = 0; i + 1 < lines.length; i++) {
+      const len = lines[i].length + lines[i + 1].length;
+      if (len < best) { best = len; at = i; }
+    }
+    lines.splice(at, 2, lines[at] + " " + lines[at + 1]);
+  }
+  return lines;
+}
+
+const flatText = (s) => String(s).replace(/\s+/g, "");
+
 /* How a node is lettered, and so how much room it takes: the lines of its name,
  * the size of the hand, and either the radius of the circle drawn round it or
  * the half-width and half-height of the bare lettering. The layout, the rings
- * and the points where arcs stop all read this one description. */
+ * and the points where arcs stop all read this one description. On a traced
+ * sheet a name is lettered with the lines he wrote it on (d.lines). */
 function boxOf(d) {
   if (d.year) return { hw: 13, hh: 13, r: 12.5, lines: [], fs: 10.5 };
   const note = isNote(d), ring = isRinged(d);
   const fs = (note ? 9 : (d.wc > 1 ? 11.6 : 10.8)) * LS;
-  const n = d.label.length;
   let lines;
-  if (ring) lines = wrapName(d.label, Math.max(7, Math.ceil(Math.sqrt(n) * 2.1)), 4);
-  else if (note) lines = wrapName(d.label, 26, 3);
-  else lines = wrapName(d.label, n > 16 ? 14 : 16, 3);
+  if (d.lines && d.lines.length && flatText(d.lines.join("")) === flatText(d.label)) lines = d.lines;
+  else lines = breakName(d.label, note ? "note" : ring ? "ring" : "person", ring ? 5 : 4);
   const longest = Math.max(...lines.map((l) => l.length), 1);
   const hw = longest * fs * 0.27 + 2, hh = lines.length * fs * 0.56 + 1;
   if (ring) {
@@ -480,10 +551,14 @@ function layout(nodes, edges, seed, ratio) {
  * the page, keyed by network id, for a .rete published before the placements
  * were added to it. */
 const TRACED = (typeof LOMBARDI_TRACED === "object" && LOMBARDI_TRACED) || {};
+/* The generated arrangements, same shape, for sheets that were not traced. They
+ * are not his placement: no photograph goes under them. */
+const ARRANGED = (typeof LOMBARDI_ARRANGED === "object" && LOMBARDI_ARRANGED) || {};
+const placedOf = (id) => TRACED[id] || ARRANGED[id];
 
-function tracedFromRows(rows) {
+function tracedFromRows(rows, iri) {
   if (!rows || !rows.length) return null;
-  const tr = { w: +rows[0].pw, h: +rows[0].ph, p: {} };
+  const tr = { w: +rows[0].pw, h: +rows[0].ph, p: {}, l: (TRACED[localName(iri)] || {}).l };
   if (!(tr.w > 0 && tr.h > 0)) return null;
   for (const r of rows) tr.p[localName(r.n)] = [+r.x, +r.y];
   return tr;
@@ -495,6 +570,7 @@ function placeTraced(nodes, edges, tr) {
   const loose = [];
   for (const d of nodes) {
     const p = tr.p[localName(d.id)];
+    d.lines = tr.l && tr.l[localName(d.id)];      // the lines he wrote the name on
     d.pin = false; d.box = boxOf(d);
     d.loose = !p;
     if (p) { d.x = p[0]; d.y = p[1]; } else loose.push(d);
@@ -518,10 +594,12 @@ function placeTraced(nodes, edges, tr) {
 }
 
 function arrangeNodes() {
-  const tr = state.places || TRACED[localName(state.work.w)];
+  const id = localName(state.work.w);
+  const tr = state.places || placedOf(id);
   LS = tr ? 1.25 : 1;
   PAPER = paperOf(state.work);
-  state.traced = !!tr;
+  state.traced = !!state.places || !!TRACED[id];
+  state.arranged = !!tr && !state.traced;
   state.looseCount = 0;
   if (tr) state.looseCount = placeTraced(state.nodes, state.edges, tr);
   else layout(state.nodes, state.edges, state.work.w, aspectFromDims(state.work.dims));
@@ -692,6 +770,7 @@ const state = {
   notation: new Map(),   // arc class IRI → {label, drawn}
   sel: null, view: { x: 0, y: 0, w: W, h: H },
   traced: false,         // this sheet's names sit at their traced positions
+  arranged: false,       // …or at a generated arrangement in his style (no photograph)
   looseCount: 0,         // …except this many, which have no mark on the paper
   fitW: W,               // view width that shows the whole sheet
   // arrange / trace mode:
@@ -701,7 +780,7 @@ const state = {
 
 /* The photograph lies under the sheet whenever the names were traced off it, or
  * while someone is tracing. */
-const photoOn = () => (state.traced || state.trace) && !!state.image;
+const photoOn = () => (state.traced || state.trace) && !state.arranged && !!state.image;
 
 function drawSheet(keepView) {
   const svg = $("sheet");
@@ -758,7 +837,7 @@ function drawSheet(keepView) {
   for (const d of state.nodes) d.box = boxOf(d);
   const rand = rng(state.work.w + "|arcs");
   const mid = middleOf(state.nodes);
-  const fitted = state.traced ? (TRACED[localName(state.work.w)] || {}).a : null;
+  const fitted = state.traced || state.arranged ? (placedOf(localName(state.work.w)) || {}).a : null;
   const taken = new Map();       // how many arcs of each source>target are drawn so far
   state.edges.forEach((e, i) => {
     const a = state.byId.get(e.s), b = state.byId.get(e.o);
@@ -1044,6 +1123,9 @@ function updateArrangeAvailability() {
 
 function baseNote() {
   const n = `${state.nodes.length} names · ${state.edges.length} arcs`;
+  if (state.arranged) {
+    return `${n} · arranged in his style, not traced · click any name`;
+  }
   if (state.traced) {
     return `${n} · placed as on the original sheet` +
       (state.looseCount ? ` · ${state.looseCount} without a mark of their own` : "") +
@@ -1309,7 +1391,7 @@ async function openWork(iri, focusNode) {
     engine.ask(`arcs · ${w.title.slice(0, 34)}`, Q.arcs(iri)),
     engine.ask(`places on the sheet · ${w.title.slice(0, 24)}`, Q.places(iri)).catch(() => []),
   ]);
-  state.places = tracedFromRows(places);
+  state.places = tracedFromRows(places, iri);
   state.placesFrom = state.places ? "graph" : (TRACED[localName(iri)] ? "page" : null);
   $("bar").firstElementChild.style.width = "68%";
 
@@ -1344,7 +1426,7 @@ async function openWork(iri, focusNode) {
  * so a company can arrive as a Person because it is one on another sheet. A
  * traced sheet knows what each of its nodes is on that sheet. */
 function sheetKinds(iri, nodes) {
-  const tr = TRACED[localName(iri)];
+  const tr = placedOf(localName(iri));
   if (!tr || !tr.i) return;
   const inst = new Set(tr.i), pers = new Set(tr.n || []);
   for (const d of nodes) {
@@ -1364,7 +1446,7 @@ const tracedWorks = new Set(Object.keys(TRACED));   // network ids with real pos
 function ratioOf(w) {
   const t = thumbs.get(w.w);
   if (t) return t.ratio;
-  const tr = TRACED[localName(w.w)];
+  const tr = placedOf(localName(w.w));
   if (tr) return tr.w / tr.h;
   return aspectFromDims(w.dims) || 1 / 0.70;
 }
@@ -1391,12 +1473,14 @@ function paintWorks(filter) {
     `<span class="ht">${esc(w.title)}</span>` +
     `<span class="hm">${metaOf(w)}</span></button>`;
   const his = list.filter((w) => tracedWorks.has(localName(w.w)));
-  const rest = list.filter((w) => !tracedWorks.has(localName(w.w)));
+  const arr = list.filter((w) => !tracedWorks.has(localName(w.w)) && ARRANGED[localName(w.w)]);
+  const rest = list.filter((w) => !tracedWorks.has(localName(w.w)) && !ARRANGED[localName(w.w)]);
   const file = (title, note, ws) => ws.length
     ? `<h3>${title} <span>${ws.length}</span></h3><p class="fnote">${note}</p>` +
       `<div class="cardrow">${ws.map(cardOf).join("")}</div>` : "";
   $("cards").innerHTML =
     file("As he placed them", "Every name where Lombardi wrote it, over the photograph of the sheet.", his) +
+    file("Arranged in his style", "His connections and his notation; the names are placed by rules measured on his traced sheets, not where he put them.", arr) +
     file("Redrawn", "His connections and his notation; the arrangement is the browser's.", rest) ||
     `<p class="hempty">nothing matches</p>`;
   $("cards").querySelectorAll(".hcard").forEach((el) =>
@@ -1427,7 +1511,7 @@ function thumbOf(w, nodes, edges, tr) {
   let arcs = "", dots = "";
   const mid = middleOf(nodes);
   const taken = new Map();
-  if (tr && !tr.a) tr = Object.assign({}, tr, { a: (TRACED[localName(w.w)] || {}).a });
+  if (tr && !tr.a) tr = Object.assign({}, tr, { a: (placedOf(localName(w.w)) || {}).a });
   edges.forEach((e, i) => {
     const a = at.get(e.s), b = at.get(e.o);
     if (!a || !b) return;
@@ -1476,7 +1560,7 @@ async function buildThumbs() {
     const nodes = [...(nodesOf.get(w.w) || new Map()).values()].sort(byNodeId);
     if (!nodes.length) continue;
     sheetKinds(w.w, nodes);
-    const tr = tracedFromRows(placesOf.get(w.w)) || TRACED[localName(w.w)] || null;
+    const tr = tracedFromRows(placesOf.get(w.w), w.w) || placedOf(localName(w.w)) || null;
     try { thumbs.set(w.w, thumbOf(w, nodes, arcsOf.get(w.w) || [], tr)); } catch (_) { continue; }
     const t = thumbs.get(w.w);
     document.querySelectorAll("[data-thumb]").forEach((el) => {
@@ -1694,7 +1778,7 @@ function wireStage() {
   $("resetpos").onclick = () => {
     try { localStorage.removeItem(posKey()); } catch (_) {}
     arrangeNodes();
-    drawSheet(); flash(state.traced ? "back to the traced positions" : "layout reset");
+    drawSheet(); flash(state.traced ? "back to the traced positions" : state.arranged ? "back to the arrangement" : "layout reset");
   };
   $("ldjson").onchange = (e) => { if (e.target.files[0]) importPositions(e.target.files[0]); e.target.value = ""; };
 

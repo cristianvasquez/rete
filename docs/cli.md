@@ -171,7 +171,9 @@ rete build data.nt -o data.rete --no-pyramid --label-index   # labels + schema, 
 rete build huge.nq.gz -o huge.rete --memory-budget-mb 3000 --label-index
 ```
 
-**The memory-bounded build (`--memory-budget-mb N`).** It writes format `0x06` directly: the sections stay in the spill, and the one write copies each of them to its final place in the output and deletes it, so the disk holds the spill (its peak is in the sort phases, and all of it when the write starts) plus an output that grows file by file as the spill shrinks: at any moment at most the data of the file being copied is in both (no intermediate file, no convert pass). A failure before the first spill file is deleted keeps the whole spill and prints its path; the output is written under a working name beside the final one and renamed once synced. It reads the input
+**The memory-bounded build (`--memory-budget-mb N`, `--in-memory`).** When neither `--memory-budget-mb` nor `--in-memory` is given (and the inputs are local `.nt`/`.nq`/`.ttl`/`.trig`/`.jelly` files without `--materialize`, `--reason`, or an explicit `--pyramid-algo louvain`), `rete build` estimates the peak in-RAM working set as 6× the uncompressed input bytes (counting `.gz`/`.gzip` inputs at 5× their on-disk size) and compares it against available memory (`MemAvailable` / cgroup v1 & v2 headroom, or `RETE_AVAILABLE_MEMORY_MB` when set). If the estimate exceeds half of available memory, `rete build` logs a notice to stderr and automatically switches to `--memory-budget-mb` set to half of available memory (at least 64 MiB); pass `--in-memory` (conflicts with `--memory-budget-mb`) to force the unbounded in-RAM build.
+
+The memory-bounded build writes format `0x06` directly: the sections stay in the spill, and the one write copies each of them to its final place in the output and deletes it, so the disk holds the spill (its peak is in the sort phases, and all of it when the write starts) plus an output that grows file by file as the spill shrinks: at any moment at most the data of the file being copied is in both (no intermediate file, no convert pass). A failure before the first spill file is deleted keeps the whole spill and prints its path; the output is written under a working name beside the final one and renamed once synced. It reads the input
 once and cuts it into chunks of about half the budget, or smaller where the
 chunk's dictionary would take its working set past 85% of the budget (0.4.2):
 a term-dense stretch, two new terms per statement like the OpenCitations Meta
@@ -196,6 +198,21 @@ pass works on ids and reads its strings back from the finished file. Up to
 rewritten, 4 B per chunk-local term: 15.0 GB for half of OpenCitations Meta,
 which is why that graph had to be split.
 
+**Stopping and resuming (`--resume`, `--discard-spill`, `--no-checkpoint`).** A memory-bounded build with an output file checkpoints as it goes, so a build that was stopped (SIGTERM, Ctrl-C, a crash, a full disk, a reboot) continues instead of starting over. Its spill lives in a directory named from the output's absolute path (`<tmp-dir>/.rete-extbuild-resume-<hash>`), with a `state.json` beside the files. On any stop the spill is kept and the command prints one line, `resume with: rete build … --resume`, and exits with **75**; on success the spill is deleted. `--resume` continues the build of the same output; `--discard-spill` deletes the spill of that output and builds from scratch; a plain build of an output that has a resumable spill refuses and names both. `--no-checkpoint` keeps the old behaviour (nothing is retained for a resume). `state.json` is written atomically and synced, and holds the state version, the engine version and source revision, the stage reached, the build's output-affecting options, each input's size, modification time and BLAKE3 digest, every spill file's size and BLAKE3 digest, and the peak and current RSS of each stage. A resume refuses, naming the field with its old and new values, if the version, any option or any input differs; a spill file that is missing, short or altered is refused by name. `--memory-budget-mb` is the one option a resume may change (the output does not depend on it). Resumed or not, the file has the same bytes as an uninterrupted build apart from the build record (timings, RSS), which describes the run that wrote it.
+
+What is checkpointed, and what a resume repeats:
+
+| Stage | Checkpoint | A resume repeats |
+| --- | --- | --- |
+| Chunking | every sealed chunk | re-reads the input and skips the statements already in sealed chunks (parse only, checked against a running digest); the unsealed tail of one chunk is re-parsed |
+| Dictionary merge | every two minutes inside the one k-way pass (the merge writes its outputs sequentially: the checkpoint records the first unhandled term of each space, every output file's length and BLAKE3, and each chunk's remap counters), and when it ends | reads the checkpointed outputs back to verify them, cuts them to their checkpointed length, skips each chunk's term files past the recorded terms (decoding only), and continues; at most two minutes of merging, plus the predicate merge and the section encoding (not checkpointed), are redone |
+| Remap | when the first permutation's runs are written | the whole remap, if stopped inside it |
+| Text index | when its sections are written | the text pass |
+| Permutations | each permutation, once its section is written | the permutation in progress; the first permutation restarts from the remap checkpoint |
+| Quad index, labels and schema, card | each, when done | the one in progress |
+| Final write | none | the write (a `.partial` file, deleted and rewritten; the copy deletes spill files as it goes, so the checkpointed files are kept as second hard links until the write ends) |
+
+Chunk files and the checkpointed files are hard-linked into `keep/`, so a stage can delete its inputs and a resume still finds the exact checkpoint; this costs no copy, but a file stays on disk until the next checkpoint no longer needs it, which raises the spill peak (see the measurements below). Not resumable: a build from stdin (it checkpoints nothing and `--resume` is refused; the input cannot be read again), and `rete convert` and `rete merge`, which have no `--resume`. A stop inside a stage other than chunking or the dictionary merge loses that stage's work; the longest is the remap. SIGTERM and SIGINT stop at the next safe point and exit 75; SIGKILL and power loss resume from the last checkpoint.
 **Its spill is compressed, and holds the statements once.** Every spill file
 goes through zstd at a fast level, in independent blocks: the statements as
 sorted runs of delta-varint ids (1.6 B per statement in a chunk, about 2 B in a
@@ -272,9 +289,12 @@ with the bytes it had read and no rows. Only the content, and the byte budget
 (which counts reads and gives the same answer every time), decide which
 queries the card keeps.
 `rete recard` and `rete merge` do the same under their own
-`--memory-budget-mb`. Without a budget (the in-RAM build) nothing changes: the
-reader's caches are sized from the free RAM and no query is stopped. The ceiling
-reads `/proc`, so it is a Linux feature; elsewhere no query is stopped.
+`--memory-budget-mb`, and every starter query's lazy open also caps its
+dictionary and tile caches to the command's budget (accounting for resident
+`0x05` spill directories before the output file exists) on all platforms.
+Without a budget (the in-RAM build) nothing changes: the
+reader's caches are sized from the free RAM and no query is stopped. The RSS ceiling
+reads `/proc`, so it is a Linux feature; elsewhere the cache caps still apply, while no query is stopped mid-run.
 `RETE_COST_MEMORY_HEADROOM_MB` replaces the 32 MiB (the tests set it to 0).
 
 The costs are measured twice, and only the second set is recorded. The first
@@ -292,40 +312,38 @@ default is a warning.
 
 <a id="quoted-triple-syntax-on-input"></a>
 **Quoted triples on input (`--quoted-triple-syntax`).** The same flag name and
-the same two values `rete export` takes, pointed the other way: which surface a
+the same two values `rete export` takes, pointed the other way: what a
 `<< … >>` in a **Turtle or TriG** input *means*. `rete validate` takes it too.
 
 | value | `<< s p o >>` reads as | `<<( s p o )>>` reads as |
 | --- | --- | --- |
-| `rdf-star` (default) | a **quoted triple** — one term, subject or object position | a syntax error |
-| `rdf12` | a **reifier**: `_:r rdf:reifies <<( s p o )>>` plus a statement about `_:r` | a **triple term**, object position only |
+| `rdf12` (default) | a **reifier**: `_:r rdf:reifies <<( s p o )>>` plus a statement about `_:r` | a **triple term**, object position only |
+| `rdf-star` | a **quoted triple** — one term, subject or object position | a syntax error |
 
-The same file parses into **two different graphs** under the two values. That is
-not a rete quirk — RDF-star and RDF 1.2 genuinely give `<< s p o >>` different
-meanings, and nothing in the bytes says which one the author meant, so it cannot
-be detected and has to be told.
+The same file is **two different graphs** under the two values, and nothing in
+the bytes says which one the author meant. `rdf12` also reads the rest of RDF
+1.2 Turtle: `{| … |}` annotations and `"…"@lang--dir` directional literals.
 
-`rdf12` also reads the rest of RDF 1.2 Turtle: `{| … |}` annotations (which
-expand to a reifier carrying the annotation's properties) and `"…"@lang--dir`
-directional literals.
+**The default changed in 0.8.0.** Before, it was `rdf-star`. To keep the old
+reading, pass `--quoted-triple-syntax rdf-star`.
 
-**Why the input default is `rdf-star` while the export default is `rdf12`.**
-They answer different questions. Export asks *who can read this?* — and current
-parsers want RDF 1.2. Input asks *what did the author mean?*, where the two
-possible mistakes are not equal:
+**The one case to watch.** An RDF-star file read as RDF 1.2 still parses, with a
+different graph. So when a Turtle or TriG input uses `<< s p o >>`, has no
+`VERSION "1.2"` (or `@version "1.2"`) directive, and you did not pass the flag,
+rete says so, once per input, on stderr:
 
-- An RDF-star file read as `rdf12` **parses**, and gives you a different graph.
-  Silently. That is the failure this flag exists to prevent, and it is the same
-  one [#262](https://github.com/caviri/rete/pull/262) found on the write side.
-- An RDF 1.2 file read as `rdf-star` is a **hard parse error**, because `<<(`
-  belongs to RDF 1.2 alone. rete detects that case and names the flag in the
-  error rather than complaining about a stray `(`.
+```
+warning: claims.ttl: `<< s p o >>` was read as an RDF 1.2 reifier (`_:r rdf:reifies <<( s p o )>>`): the input has no `VERSION "1.2"` and no quoted-triple syntax was chosen. If it was written for RDF-star, where it is a quoted triple, read it as RDF-star: pass `--quoted-triple-syntax rdf-star`.
+```
 
-Only one of those is recoverable, so the default is the one that makes the other
-mistake loud. The consequence to know: `rete export --format trig` writes
-`rdf12` by default, so re-ingesting rete's own dump takes
-`--quoted-triple-syntax rdf12` — or export with `--quoted-triple-syntax
-rdf-star` and it re-ingests with no flag at all.
+The build record counts such inputs (`counts.reifier_notices`). Passing either
+value, a version directive, or using only `<<( s p o )>>` keeps it quiet. The
+check reads the same bytes the parser reads, as they stream past, so it costs no
+second pass over a large file.
+
+A build of `rete-core` without the `rdf12-turtle` feature has no RDF 1.2
+Turtle parser: it still reads plain Turtle/TriG, and refuses `<<`, `{|` and the
+rest with an error that names the feature.
 
 **N-Triples, N-Quads and RDF/XML ignore the flag.** Their reader is rete's own,
 it has accepted both `<< s p o >>` and `<<( s p o )>>` since 0.3.2, and RDF 1.2
@@ -340,17 +358,31 @@ quoted triples builds byte-for-byte identically under either value. See
 which also covers using the two flags together to **translate** between the two
 worlds.
 
-`--permutations 3|6` (default **6**) chooses how many index permutations to
-store. `6` writes SPO, POS, OSP, SOP, PSO and OPS; `3` writes only SPO, POS and
+`--subject-layout spo|shape` (default **`spo`**) chooses how default-graph
+subject lookups are stored. `spo` writes format `0x08` tiled triple
+permutations; `shape` writes the format `0x09` shape-columnar subject section
+([SPEC.md §4.13](SPEC.md#413-format-0x09-shape-columnar-subjects-and-triple-term-string-elision),
+presence `P_SHAPES`), grouping subjects by their
+characteristic predicate set into column frames (`BITPACK`, `RLE`, `CONST`,
+`DELTA`, `DICT`, or `MULTI` lists) so multi-predicate subject stars (`?s a <C> ;
+<p1> ?o1 ; <p2> ?o2`) stream directly from column frames without per-predicate
+index joins. Incompatible with `--cluster-subjects-by-class`.
+
+`--permutations 2|3|6` chooses how many index permutations to store (`6` by
+default for `--subject-layout spo`; `3` by default for `--subject-layout shape`).
+`6` writes SPO, POS, OSP, SOP, PSO and OPS; `3` writes only SPO, POS and
 OSP — the orders that decide *routing*. Those three tie the longest bound prefix
 on all eight triple-pattern shapes, so a 3-permutation file answers **every query
 with the same rows, from the same tiles**; what it gives up is the sort-merge
 join, on the three (bound-set, join-column) shapes SOP/PSO/OPS existed for —
 most visibly `?s <p1> ?o1 . ?s <p2> ?o2`, two bound predicates sharing a subject.
-The three orders are 36.8%–50.5% of a built file
-([BENCHMARK.md](BENCHMARK.md#the-merge-join-permutations-cost-vs-benefit)), and
-the file records its own set in the header, so `rete info` / `rete stats` and the
-card's `signals.permutations` all report it.
+With `--subject-layout shape`, `--permutations 2` stores only `POS` and `OSP`
+(header `perm_mask = 0b000110`), omitting `SPO` altogether because the `0x09`
+shape section answers every subject-leading scan, export, card profile and
+derived-IRI check itself. The three merge-join orders are 36.8%–50.5% of a built
+file ([BENCHMARK.md](BENCHMARK.md#the-merge-join-permutations-cost-vs-benefit)),
+and the file records its own set in the header, so `rete info` / `rete stats`
+and the card's `signals.permutations` all report it.
 
 **A 3-permutation file is not readable by a Rete older than this one** — it
 refuses loudly (`malformed container: expected 6 permutation sections`, exit 1)
@@ -411,6 +443,132 @@ says so in its header: a Rete that does not know the flag refuses it by name.
 rebuilds the dropped chunks. `Rete::query_ranged` (the one-request single-pattern query)
 refuses such a file; `sparql-url` and the rest read it.
 
+`--blobs[=MIN]` (format `0x08`, off by default) stores files kept as
+`xsd:base64Binary` literals in a blob section, raw and once per content
+([SPEC.md §5.4](SPEC.md#54-stored-files-0x08-optional)): every one of at least MIN
+decoded bytes, 16384 with `--blobs` alone (a value needs `=`: `--blobs=65536`).
+Answers are the same literals. `fn:blobRef` gives a stored file's byte range in the
+`.rete`, so a page can show a photo or stream a video with HTTP range requests,
+and `fn:blobSize` and `fn:blobType` its size and type. Both builds write it,
+`--memory-budget-mb` too, and the build record keeps MIN. A Rete older than 0.8.1
+refuses a file with the section by name. `rete merge` writes stored files inline
+again; `rete repyramid` keeps them. The Python and JavaScript builds, the browser
+engine and the MCPB tools take the same option as `blobs`. See
+[Files in a .rete](stored-files.md) for reading a stored file from a page.
+
+```sh
+rete build photos.nt -o photos.rete --blobs
+rete build manifest.ttl -o media.rete --blobs-dir ./assets
+rete sparql photos.rete 'SELECT ?s (<https://w3id.org/rete/fn#blobRef>(?img) AS ?r)
+  WHERE { ?s <http://schema.org/image> ?img }'
+```
+
+`--blobs-dir <DIR>` attaches external binary files referenced as
+`"relative/path.bin"^^<https://w3id.org/rete/ns#file>` inside `<DIR>` directly
+into the `0x08` blob section (`BLOB_DATA`, deduplicated by BLAKE3-128),
+rewriting each object to the standard `ns#blob` reference without
+base64-encoding assets in `.nt` or `.ttl` (or sealing them into `rete:sealed`
+items when `--seal-key` is also given). Every path is canonicalized and
+checked for containment inside `<DIR>` (`..`, absolute paths and symlink escapes
+are refused). Works in both in-RAM and `--memory-budget-mb` builds; extract or
+list stored blobs with [`rete blob`](#rete-blob-file-or-url-ref-or-hash----list---json---offset-n---length-m--o-path---memory-budget-mb-n---key-file).
+
+`--seal-key FILE` (format `0x08`, off by default) encrypts every canonical
+`xsd:base64Binary` literal (and any `--blobs-dir` `ns#file` attachment), whatever its
+size, into the blob section ([SPEC.md §5.5](SPEC.md#55-sealed-values-0x08-optional)).
+FILE holds 32 raw bytes or 64 hex characters; `rete keygen --seal` makes one. It implies
+the blob section (`--blobs=MIN` then applies to the values left unsealed), and both
+builds write the same bytes. A base64 value that is not canonical, or that sits inside a
+quoted triple, fails the build with the count and the first subject. The build record
+keeps the key id (`params.seal`) and a keyed digest of each input, never the key or a
+plain input hash. A Rete before 0.9.0 refuses such a file by name. Read it with `--key`
+(below); see [Sealed values](sealed.md).
+
+`--encrypt-to RECIPIENT` (repeatable, an `age1...` key from `rete keygen --age`) and
+`--encrypt-passphrase-env VAR` write the finished file as an age-encrypted
+`.rete.age` ([Encrypted files](encrypted-files.md)): the build runs as usual into
+`<out>.plain.rete` next to `-o`, which is then encrypted into `-o` and removed. A
+build that is killed can leave the plain file behind: delete it. They combine with
+`--seal-key`.
+
+```sh
+rete keygen --seal > photos.key
+rete build photos.nt -o photos.rete --seal-key photos.key
+```
+
+`--seal-key SLOT=FILE`, `--seal-predicate IRI=SLOT` and `--seal-base64 SLOT|none`
+seal **the values of chosen predicates**, each under its own key, so one file can
+serve several audiences (feature `seal-literals-v1`, [SPEC.md §5.5](SPEC.md#55-sealed-values-0x08-optional)).
+`--seal-key` and `--seal-predicate` repeat. Every literal object of a sealed
+predicate is sealed under its slot's key, whatever its datatype or language: a
+base64Binary one stays a sealed file, any other becomes a sealed literal, padded to
+a multiple of 32 bytes. `--seal-base64` says where the base64 values no predicate
+covers go (`none` leaves them in clear); with only a bare `--seal-key FILE` it is
+slot 0, as before. A predicate with an IRI or blank node as an object, or one that
+a quoted triple names, is refused by name. Both builds write the same bytes.
+
+```sh
+rete build people.ttl -o people.rete \
+  --seal-key 0=media.key   --seal-base64 0 \
+  --seal-key 1=staff.key   --seal-predicate http://schema.org/email=1 \
+                           --seal-predicate http://schema.org/telephone=1 \
+  --seal-key 2=health.key  --seal-predicate http://example.org/diagnosis=2
+rete query people.rete --key staff.key "SELECT ?p ?e WHERE { ?p <http://schema.org/email> ?e }"
+```
+
+With a slot's key the output, `FILTER`, `ORDER BY`, `GROUP BY`, aggregates and
+`BIND` see the original literal, and a constant in a pattern is found through a
+blind index without decrypting the column. Without it the value is a `rete:sealed`
+term: counts, joins on the subject, `OPTIONAL` and `EXISTS` still work; functions
+and comparisons on it are type errors. Equal values are one term, so the number of
+distinct values, how many subjects share each, an approximate length and the
+access pattern are visible; put what must not be in a separate file, encrypted
+whole ([Encrypted files](encrypted-files.md)). A `FILTER` over a sealed column
+(`CONTAINS`, a range) opens every candidate: it is a scan. A reader that does
+not know `seal-literals-v1` refuses the file by name.
+
+`--typed-values` (format `0x08`, presence `P_VALUES`, off by default) writes
+typed physical literal pages and per-predicate value zone maps
+([SPEC.md §6.7](SPEC.md#67-typed-physical-values-and-value-zone-maps-0x08-optional)):
+8 KiB binary `TypedVal` pages for Group 3 numbers, booleans and timestamps plus
+16 KiB value-sorted `(value, subject, object)` tiles per predicate. SPARQL
+numeric and date range `FILTER`s prune non-overlapping tiles without touching
+`DICT_DATA`, and numeric arithmetic, `ORDER BY`, `MIN`/`MAX` aggregates and
+columnar table scans decode values directly in binary. An older `0x08` reader
+safely ignores the section while `rete verify` checks its BLAKE3 digests.
+
+`--spatial-index` (format `0x08`, presence `P_SPATIAL`, off by default) writes
+compact little-endian ISO WKB geometries clustered along a 64-bit Hilbert curve
+behind a two-level packed static R-tree (`spatial-leaves` + `spatial`,
+[SPEC.md §6.8](SPEC.md#68-spatial-wkb-and-64-bit-hilbert-r-tree-0x08-optional)).
+Accelerates GeoSPARQL `FILTER`s (`geof:sfIntersects`, `geof:sfWithin`,
+`geof:sfContains`, `geof:distance`) and magic properties
+(`fn:spatialIntersects`, `fn:spatialWithin`, `fn:spatialNear`) so selective
+bounding-box and radius queries fetch only overlapping Hilbert tiles and zero
+unmatching WKT dictionary chunks.
+
+`--vector-index` (format `0x08`, presence `P_VECTORS`, off by default) builds a
+quantized IVF vector ANN index (`vector-leaves` + `vector`,
+[SPEC.md §6.9](SPEC.md#69-quantized-ivf-vector-ann-index-0x08-optional)) over
+`<https://w3id.org/rete/ns#vector>` literals and any predicates named by
+`--vector-predicate <IRI>` (repeatable; indexes JSON float arrays `"[...]"`).
+`--vector-quant sq8|f32` selects 8-bit scalar quantization (`sq8`, default, 4×
+smaller) or full 32-bit floats (`f32`); `--vector-metric cosine|l2|dot` selects
+L2-normalized cosine similarity (`cosine`, default), squared Euclidean distance
+(`l2`) or inner product (`dot`). Queries run via
+`(?s ?score) <https://w3id.org/rete/fn#nearest> ("[...]" k)` (or
+`<http://jena.apache.org/vec#nearest>`) over local and HTTP Range readers.
+
+`--csr[=both|out]` (format `0x08`, presence `P_CSR`, off by default; value takes
+`=`) builds an on-disk paged CSR adjacency section (`csr-leaves` + `csr`,
+[SPEC.md §6.10](SPEC.md#610-on-disk-paged-csr-adjacency-section-0x08-optional)):
+pre-partitioned ~64 KiB vertex pages over the default graph's node-to-node
+edges, streamed directly from sorted `SPO` (and `OSP` for reverse) tiles in both
+in-RAM and `--memory-budget-mb` builds with zero intermediate edge vector.
+`--csr` (or `--csr=both`) writes forward (`out`) and reverse (`in`) pages;
+`--csr=out` writes forward pages only. `rete edges --csr` and Python
+`Graph.csr()` stream pages directly out of `CSR_DATA`.
+
 `--named-graphs quad` (the default, and since format `0x06` the only layout)
 stores the named graphs of an N-Quads/TriG input in the **quad index**. The
 `0x05` alternative, `per-graph` (one permutation index per graph, the
@@ -438,20 +596,24 @@ container section-count error as above, on every query, export and remote open
 engines must read.
 
 The flag exists on `build` only. The two commands that re-assemble an existing
-file do not re-decide how it was built: [`repyramid`](#rete-repyramid-file--o-outrete---type-predicate-iri---pyramid-algo-louvaintypes---text-index---label-index---card-)
+file do not re-decide how it was built: [`repyramid`](#rete-repyramid-file--o-outrete---type-predicate-iri---pyramid-algo-louvaintypes---text-index---label-index---card----key-file)
 **preserves its input's set** (and says so on stderr when that set is not the
-default six), and [`merge`](#rete-merge-inputs--o-outrete---memory-budget-mb-n---tmp-dir-dir---card----no-card-costs)
+default six), and [`merge`](#rete-merge-inputs--o-outrete---memory-budget-mb-n---tmp-dir-dir---card----no-card-costs---key-file)
 writes the **union** of its inputs' sets — one full shard is enough to keep the
 merge-join orders its queries relied on. To change a file's set, rebuild it from
 its RDF source.
 
 #### Full-text index: `--text-index` and its scope
 
-`--text-index` adds a TEXT_INDEX section: every word of every literal object in
-the index's **scope** maps to the subjects that carry it. `rete search
---contains` answers from it, and SPARQL uses it to prune a `FILTER(CONTAINS(…))`
-before re-checking every row. Three flags set the scope; each needs
-`--text-index`, and `repyramid` takes them too:
+`--text-index` adds a **postings** text-index section (kind 12, since 0.8):
+every word of every literal object in the index's **scope** maps to the literals
+that carry it, grouped by property, with the word's frequency and the literal's
+length. `rete search --contains` answers from it, SPARQL uses it to prune a
+`FILTER(CONTAINS(…))` before re-checking every row, and `text:query` ranks with
+BM25 from its statistics and checks a property from it (see [Full-text
+search](sparql.md#text-query)). A reader older than 0.8 does not open the
+section and scans instead, which is correct and slower. Flags set the scope and
+the analyser; each needs `--text-index`, and `repyramid` takes them too:
 
 | flag | default | what it covers |
 | --- | --- | --- |
@@ -459,6 +621,8 @@ before re-checking every row. Three flags set the scope; each needs
 | `--text-index-graphs default\|all` | `default` | `default`: the default graph's literals — the scope of every index built before 0.4.0. `all`: those and every named graph's. |
 | `--text-index-include <IRI>` | every predicate | only the literals of this predicate; repeat the flag for several |
 | `--text-index-exclude <IRI>` | none left out | every predicate's literals but this one's; repeat for several |
+| `--text-index-positions` | off | also store word positions, so a `text:query` phrase is answered without reading literals. Costs 40 to 120% more section size (below) |
+| `--text-index-fold-accents` | off | fold accents when indexing and searching: `Andalucía` is `andalucia`. Recorded in the index, so queries fold the same way. There is no stemming |
 
 The IRI is a full one, bare or in `<…>`; a prefixed name is refused, because a
 build has no prefix map to expand it with. Include and exclude do not combine: an
@@ -497,7 +661,7 @@ the file covers rather than on how it was built:
   just without the shortcut. (Before 0.4.0 the pushdown also ran inside `GRAPH`
   against a default-graph index, where it returned no rows at all; from 0.3.0
   to 0.4.1 it dropped the rows whose `STR(?o)` matched an IRI.)
-- **An include/exclude index is stored as section kind 11**, not 6. Readers
+- **An include/exclude word index (0.4 to 0.7) is stored as section kind 11**, not 6. Readers
   older than 0.4.0 do not know kind 11 and see no text index: `rete search
   --contains` says the file has none, and `CONTAINS` scans. That is on purpose.
   Those readers prune `CONTAINS` with whatever text index they find, as if it
@@ -507,9 +671,49 @@ the file covers rather than on how it was built:
   never less.
 
 A carded build records the flags in its build-info (`text_index_graphs`,
-`text_index_include`, `text_index_exclude`), next to `text_index`.
+`text_index_include`, `text_index_exclude`, `text_index_positions`,
+`text_index_fold_accents`, `text_index_legacy`), next to `text_index`.
 
-**What a scope saves**, measured on the OpenCitations Meta sample (M=1200,
+**Postings index: size, build and query costs.** Three real files, built in RAM
+(`--no-pyramid`): the AIFdb US2016 corpus (473,130 statements, 53,596 short
+claims), the Albalá archive catalogue (927,534 statements, 69,902 Spanish titles)
+and one Ramon Llull OCR file (284 statements, 71 literals of ~200 KB). Section =
+token table + postings.
+
+| file | word index (kind 6) | postings | postings + positions |
+| --- | --: | --: | --: |
+| AIFdb US2016 | 746,329 B | 1,595,690 B (2.1×) | 2,204,815 B (3.0×) |
+| Albalá | 2,842,107 B | 6,300,975 B (2.2×) | 8,660,664 B (3.0×) |
+| Llull OCR | 6,097,994 B | 12,665,398 B (2.1×) | 27,727,600 B (4.5×) |
+
+Build time and peak RSS, same builds (seconds / MB): AIFdb 1.76 / 135 with the word
+index, 1.70 / 144 with postings, 1.70 / 163 with positions; Albalá 5.00
+/ 201, 5.02 / 246, 5.04 / 228; Llull 7.01 / 307, 6.15 / 331, 6.57 / 405 (no text index:
+1.58 / 131, 4.27 / 169, 4.19 / 227). With `--memory-budget-mb 128` on Albalá: 7.9 s and 169 MB for the word index,
+9.3 s and 165 MB for postings, 9.6 s and 166 MB with positions. The postings cost
+more because they point at literals, with a frequency and a length, where the
+word index held one subject id per subject.
+
+Cold lazy reads of the same files (local file through the range reader; KB read,
+and the median of three of the time), word index → postings → postings with
+positions:
+
+| query | AIFdb | Albalá | Llull OCR |
+| --- | --- | --- | --- |
+| a rare word | 128 KB, 2 ms → 301 KB, 3 ms → same | 143 KB → 342 KB → same | 133 KB → 133 KB → 135 KB |
+| a common word (8,726 / 15,474 / 71 subjects) | 136 KB, 3 ms → 445 KB, 14 ms → same | 184 KB, 5 ms → 580 KB, 22 ms → same | 134 KB → 134 KB → 138 KB |
+| one property, `(prop "tax")` | 1,188 KB, 13 ms → 263 KB, 3 ms → same | 2,046 KB, 18 ms → 336 KB, 4 ms → same | 18,509 KB, 456 ms → 134 KB, 1.5 ms → 138 KB |
+| a phrase | 885 KB, 10 ms → 810 KB, 6 ms → **264 KB, 3 ms** | 732 KB → 553 KB → **241 KB** | 18,514 KB, 469 ms → 18,514 KB, 463 ms → **159 KB, 2.5 ms** |
+| top 20 by score, joined | 1,135 KB, 24 ms → 270 KB, 15 ms → 270 KB | 2,591 KB, 42 ms → 412 KB, 22 ms → 413 KB | 18,514 KB, 504 ms → 140 KB, 2.7 ms → 145 KB |
+
+The word index answers a bare word with one posting of subject ids, so it reads
+less there. The postings index reads literals' subjects through the POS tiles
+(the `(property, object)` prefix), which is where its extra 170 to 440 KB go; in
+return a property, a score and a phrase need no literal read, which is where the
+word index paid megabytes. A phrase on a file built without positions still reads
+the candidate literals (Llull, 18.5 MB).
+
+**What a scope saves**, measured with the word index of 0.7 on the OpenCitations Meta sample (M=1200,
 18,869,242 statements) laid out with its provenance **in the default graph**,
 memory-bounded at 3,000 MiB. The file without a text index is 166,562,617 B.
 
@@ -535,7 +739,15 @@ the same 2,178,475 tokens and the same postings, 68.3 MB, +5.4% on the 1.07 GB
 file — so the provenance becomes searchable without moving it out of its
 graphs.
 
-**In the memory-bounded build.** `--text-index`, with any scope, works with
+**In the memory-bounded build.** The postings index spills one record per word of
+each in-scope literal (word, property, object, frequency, length, positions when
+asked for), remaps the chunk-local property and object ids with the tables the
+dictionary merge already produces, sorts them externally by `(word, property,
+object)` and merges them; a posting that outgrows 8 MiB goes to disk while it is
+assembled, and the statistics come out of the same sort. The section is
+byte-identical to the in-RAM build's for every scope and option. The rest of this
+paragraph describes the word index of 0.4 to 0.7:
+`--text-index`, with any scope, works with
 `--memory-budget-mb`, and the TEXT_INDEX section is **byte-identical** to the
 in-RAM build's for the same input. Each chunk writes its literal words with
 chunk-local subject ids to `--tmp-dir` while it is sealed. The ids are remapped
@@ -557,10 +769,13 @@ default scope (3.3 M records) the text phase takes under a second of a build
 whose time goes to the 1.49 M named graphs.
 
 <a id="compression-knobs"></a>
-**Compression knobs (`--tile-kib`, `--dict-chunk-kib`, `--zstd-level`,
-`--frequent-objects`).** How the index and dictionary are cut and compressed.
-None of them changes the file format: every combination opens in every reader of
-format `0x05`, released ones included (see
+**Compression and dictionary knobs (`--tile-kib`, `--dict-chunk-kib`,
+`--dict-codec`, `--zstd-level`, `--frequent-objects`,
+`--elide-triple-term-strings`).** How the index and dictionary are cut and
+compressed. Except for `--dict-codec fsst` (codec `2`, `0x08`+) and
+`--elide-triple-term-strings` (format `0x09`), none of them changes the file
+format: every combination opens in every reader of format `0x05`, released ones
+included (see
 [compatibility.md](compatibility.md#04-writer-changes-that-every-0x05-reader-reads)),
 and every one changes the bytes but never an answer. The measurements behind the
 defaults are in [BENCHMARK.md](BENCHMARK.md#compression-04).
@@ -568,9 +783,11 @@ defaults are in [BENCHMARK.md](BENCHMARK.md#compression-04).
 | flag | default | what it trades |
 | --- | --- | --- |
 | `--tile-kib N` (4–4096) | 64 | Uncompressed size of an index tile, the unit a reader fetches and decompresses. 128 makes the file about 1% smaller and each touched tile larger; above 128 the file grows again (zstd's small-input parameters stop applying) and remote queries fetch more bytes (+9% at 256, +24% at 512). |
-| `--dict-chunk-kib N` (4–4096) | 64 | The same for dictionary chunks. |
-| `--zstd-level N` (1–22) | 9 | Level of every tile and chunk. `19` makes a file 4–9% smaller than `9` for about 2.7× the build CPU, and decodes 8–18% slower: a choice for a file built once and read for a long time. Levels between 9 and 19 gain little or nothing. |
+| `--dict-chunk-kib N` (4–4096) | 64 | Uncompressed size of a dictionary chunk (`4`–`16` pairs naturally with `--dict-codec fsst` for low-amplification cold HTTP Range lookups). |
+| `--dict-codec zstd\|fsst` | `zstd` | Dictionary chunk codec: `zstd` (`CODEC_ZSTD = 1`) or `fsst` (`CODEC_FSST_ZSTD = 2`, pure-Rust Fast Static Symbol Table compression, preserving compression ratio down to 4–8 KiB micro-chunks across native and `wasm32`). |
+| `--zstd-level N` (1–22) | 9 | Level of every zstd tile and chunk. `19` makes a file 4–9% smaller than `9` for about 2.7× the build CPU, and decodes 8–18% slower: a choice for a file built once and read for a long time. Levels between 9 and 19 gain little or nothing. |
 | `--frequent-objects N` | 0 (off) | Moves the `N` most frequent object-only terms (classes, controlled vocabularies, status literals) into the shared dictionary section, which gives them small ids where they sort ahead of the shared entities — the size effect of declaring the vocabulary in a TBox, without one. `64` made the OpenCitations samples 4.8–6.5% smaller, against 2.7–5.5% for their 499-statement TBox, and two other datasets 2.3–3.2% smaller, at no measurable build cost. With `--memory-budget-mb` too (refused up to 0.4.1): its chunks count their objects, one more pass over the chunks' terms picks the same `N` (most statements, ties by term order), and the file is the in-RAM build's, byte for byte — on the OpenCitations sample 5.75% smaller (data only, 10 chunks) and 3.80% (18.9 M statements with provenance, quad index), for about 1% more build time. |
+| `--elide-triple-term-strings` | off | Omits redundant Group 4 (`<< s p o >>`) dictionary chunk bodies (`clen = 0`), stamping format `0x09` and reconstructing triple-term strings recursively on demand from the structured `triple-terms` section ([SPEC.md §6.11](SPEC.md#611-structured-triple-terms-and-0x09-group-4-string-elision)). |
 
 Each flag falls back to an environment variable when left out
 (`RETE_TILE_KIB`, `RETE_DICT_CHUNK_KIB`, `RETE_ZSTD_LEVEL`,
@@ -674,9 +891,9 @@ bash scripts/recard/recard.sh --source /work/old.rete --out /work/new.rete   # w
 Measured on an OpenCitations Meta part (26.5 GB, 2,904,375,666 statements,
 978,932,751 terms): see [Maintaining a published card](dataset-cards.md#which-re-card-path).
 
-### `rete repyramid <file> -o <out.rete> [--type-predicate <IRI>] [--pyramid-algo louvain|types] [--text-index] [--label-index] [--card …]`
+### `rete repyramid <file> -o <out.rete> [--type-predicate <IRI>] [--pyramid-algo louvain|types] [--text-index] [--label-index] [--card …] [--key FILE]`
 Rebuild a file's pyramid **in place**, reading the triples straight from the
-existing `.rete` — no `export | build` N-Quads round-trip. Use it to add a schema
+existing `.rete` — no `export | build` N-Quads round-trip. A sealed file needs `--key`: the values are read and sealed again under the same key. Use it to add a schema
 (or a `--text-index`, a `--label-index` / a Dataset Card) to a file built before
 those existed, or to re-derive the schema pyramid under a different `--type-predicate`
 or `--pyramid-algo` (same semantics as `rete build`). The card flags match
@@ -713,8 +930,42 @@ writes. The named-graph layout is kept the same way: a quad-index input
 (`--named-graphs quad`) comes out as a quad-index file, and `merge` writes one
 when any of its inputs is one.
 
-### `rete convert <in.rete> -o <out.rete> [--tmp-dir dir] [--cluster-subjects-by-class] [--no-derive-iris] [--no-label-index] [--no-card-costs] [--memory-budget-mb N]`
-Turn a format `0x05`, `0x06` or `0x07` file into format `0x08`
+### `rete keygen --seal`
+Print a new seal key: 32 random bytes from the operating system as 64 hex characters.
+Save it to a file and give that file to `rete build --seal-key` and, to read the
+values back, to `--key` on `sparql`, `query`, `export`, `verify`, `merge`,
+`repyramid`, `blob`, `gql`, `cypher` and the `*-url` commands. A lost key cannot be recovered.
+
+### `rete keygen --age`
+Print a new age identity and its recipient, in the format of `age-keygen`: a
+`# created:` line, a `# public key: age1...` line and the `AGE-SECRET-KEY-1...`
+line. Keep the output as the identity file (`--identity`), and give the recipient
+to `rete build --encrypt-to` or `rete encrypt -r`. A lost identity cannot be
+recovered. See [Encrypted files](encrypted-files.md).
+
+### `rete encrypt <in> (-r RECIPIENT ... | --passphrase-env VAR) -o <out.rete.age>`
+Encrypt a file to age recipients (`-r`, repeatable) or to a passphrase held in an
+environment variable, as a standard age v1 file that `age -d` also reads and every
+command below reads by range with `--identity`. The input must be plain. The file
+is written beside `-o` and renamed into place. The work factor of a passphrase is
+age's default, 2^18.
+
+### `rete decrypt <in.rete.age|URL> -o <out> (--identity FILE | --passphrase-env VAR)`
+Write the plain file back, byte for byte what `age -d` gives. It reads everything,
+so a damaged or truncated chunk fails before the output exists.
+
+### `--identity FILE` and `--passphrase-env VAR` (every command)
+Open an age-encrypted file or URL: `--identity` is an identity file (`AGE-SECRET-KEY-1...`
+lines; `-` reads stdin), repeatable; `--passphrase-env` names a variable that holds the
+passphrase, repeatable. They work on every command that opens a `.rete`, a path or a
+URL, and a plain file ignores them. Without one an age file fails with a message that
+says so. A file whose recipients are SSH or plugin keys is refused by name; so is the
+ASCII-armored form. A command that edits a file in place (`recard`, `convert` in
+place and the like) refuses an age file: decrypt, edit, encrypt again. See
+[Encrypted files](encrypted-files.md).
+
+### `rete convert <in.rete> -o <out.rete> [--tmp-dir dir] [--cluster-subjects-by-class | --subject-layout spo|shape] [--permutations 2|3|6] [--typed-values] [--no-derive-iris] [--no-label-index] [--no-card-costs] [--memory-budget-mb N]`
+Turn a format `0x05`, `0x06`, `0x07` or `0x08` file into format `0x08` (or format `0x09` when `--subject-layout shape` is passed; `--typed-values` adds the `P_VALUES` accelerator section, and `--permutations 2|3|6` selects the target permutation set)
 ([SPEC §4.11](SPEC.md#411-format-0x08-and-compatibility)) without going back to the
 RDF source. Format `0x08` keeps its dictionary in the SPARQL order
 ([SPEC §5.2](SPEC.md#52-term-order-0x05-0x07-bytes-0x08-sparql)), so every term gets a
@@ -799,11 +1050,13 @@ rete convert nanopubs.rete -o nanopubs-08.rete --memory-budget-mb 2800 --tmp-dir
 rete verify davidrumsey-08.rete
 ```
 
-### `rete merge <inputs…> -o <out.rete> [--memory-budget-mb N] [--tmp-dir dir] [--card …] [--no-card-costs]`
+### `rete merge <inputs…> -o <out.rete> [--memory-budget-mb N] [--tmp-dir dir] [--card …] [--no-card-costs] [--key FILE]`
 Fold several `.rete` files into one without going back through text — the way to
 consolidate a sharded dataset when the original RDF is gone or expensive to
 re-emit. It reads the **shards** (dictionary-encoded and compressed, roughly a
 quarter of the RDF bytes), so it skips the conversion and the parse.
+
+Sealed inputs need their keys (`--key`, one for every slot): merge reads the values and seals the merged file again the same way: the same slots, the same sealed predicates, and every `xsd:base64Binary` literal of every input in the base64 slot. Sealed inputs must share one plan (slots, keys, predicates, base64 slot).
 
 `merge` writes format `0x06` directly, the way the memory-bounded build does: the
 spill plus one output on disk, no intermediate file. Its output is the direct
@@ -1004,7 +1257,7 @@ elsewhere they may land on the bar's line.
 
 ## Validating
 
-### `rete validate <inputs…> [--format nt|nq|ttl] [--strict] [--quoted-triple-syntax rdf12|rdf-star]`
+### `rete validate <inputs…> [--format nt|nq|ttl] [--strict] [--quoted-triple-syntax rdf12|rdf-star] [--memory-budget-mb N]`
 Parse RDF input(s) without building, to check they are well-formed
 N-Triples/N-Quads/Turtle. Reports statement and named-graph counts, or exits
 non-zero with a precise parse error (file, line, column).
@@ -1013,6 +1266,15 @@ non-zero with a precise parse error (file, line, column).
 rete validate data.ttl
 curl -s https://host/data.nt | rete validate - --format nt
 ```
+
+`validate` reads the input once and keeps counters, so its memory does not grow
+with the input: about 10 MB for 50 million statements, gzipped or not. The only
+thing that can grow is the set of distinct named graph names it counts. That
+count is exact; the set spills to disk when it passes `--memory-budget-mb`
+(default 512, spill in `--tmp-dir`, default the system temporary directory), so
+a file with millions of graphs still validates in a small budget. A JSON-LD or
+YAML-LD document is the exception: it is expanded whole and needs the memory for
+that. `--progress` shows where a long run is, as on [`build`](#progress).
 
 It also reports **invalid IRIs**, because "it parses" and "it is valid RDF" are
 different claims and only the second one predicts whether a dump will load
@@ -1024,8 +1286,8 @@ to ask *which surface is this file actually in?* — the counts differ, because
 the graphs do:
 
 ```sh
-rete validate claims.ttl                               # 2 statement(s)  — << >> is a quoted triple
-rete validate claims.ttl --quoted-triple-syntax rdf12  # 4 statement(s)  — << >> is a reifier
+rete validate claims.ttl                                # 4 statement(s)  — << >> is a reifier
+rete validate claims.ttl --quoted-triple-syntax rdf-star  # 2 statement(s)  — << >> is a quoted triple
 ```
 
 ### Invalid IRIs
@@ -1162,16 +1424,23 @@ on this file is the whole dataset, 1.5 M provenance graphs included.
 
 <span id="rete-verify-file"></span>
 
-### `rete verify <file> [--section <name>]`
+### `rete verify <file> [--section <name>] [--key FILE]`
 Check the file's integrity. On a format `0x06` file: the header's bounds, the
 root and card digests, every section against its digest in the root, and the
 content hash recomputed from them; a failure names the section
 (`FAILED — content hash mismatch: the digest of index does not match`).
 `--section <name>` checks one section: `dict`, `index`, `quad`, `labels`,
-`text`, `pyramid`, `schema`, or a directory (`dict-leaves`, `index-leaves`,
-`quad-leaves`, `label-leaves`, `text-leaves`). On a `0x05` file: recompute the
+`text`, `text2`, `pyramid`, `blob`, `values`, `spatial`, `vector`, `csr`,
+`triple-terms`, `shape`, `card-annex`, `schema`, or a front directory
+(`dict-leaves`, `index-leaves`, `quad-leaves`, `label-leaves`, `text-leaves`,
+`text2-leaves`, `values-leaves`, `spatial-leaves`, `vector-leaves`,
+`csr-leaves`, `shape-leaves`, `label-root`). On a `0x05` file: recompute the
 blake3 content hash and compare to the header, and check the LABEL_INDEX /
 SCHEMA sections against their own digests (they are outside its content hash).
+
+On a sealed file the digests cover the ciphertext. With `--key FILE` (repeatable)
+it also opens every sealed item of that key's slot, checks that the blind index of
+sealed literals lists each one, and fails naming the first that does not open.
 Exits non-zero on corruption/truncation. Sections are streamed in 8 MiB reads,
 so verifying a 49 GB file needs megabytes, not 49 GB.
 
@@ -1245,8 +1514,29 @@ section directory rather than read out of the card — see
 ### `rete graphs <file>`
 List the named-graph IRIs in a dataset (the default graph is unnamed).
 
-### `rete export <file> [--format nq|ttl|trig|jsonld|hdt] [--graph G] [--subject S] [--predicate P] [--object O] [--sanitize-iris] [--no-prefixes] [--quoted-triple-syntax rdf12|rdf-star] [--compress none|zstd|gzip] [--compress-level N] [--in-memory]`
+### `rete blob <file-or-url> (<ref-or-hash> | --list [--json]) [--offset N] [--length M] [-o PATH] [--memory-budget-mb N] [--key FILE]`
+List stored binary blobs or stream raw byte slices out of a local or remote
+`http(s)://` `.rete` file (`BLOB_DATA`, format `0x08` data kind 24) in 256 KiB
+range chunks with zero base64 expansion. `--list` prints every stored blob's
+BLAKE3-128 hex hash, decoded byte length, MIME type and `fn:blobRef` query
+string (`--json` emits JSON). Passing a `fn:blobRef` string
+(`off=<abs>&len=<n>[&type=<mime>]`), a `ns#blob` lexical token, or a BLAKE3-128
+hex hash (or unique prefix) streams the raw bytes to stdout or `-o <PATH>`,
+optionally sliced to `[--offset N, --offset N + --length M)`. With `--key FILE`
+(repeatable), a `rete:sealed` token or sealed `fn:blobRef` (`seal=rsl1&slot=&rel=`)
+is decrypted and authenticated before streaming.
+
+```sh
+rete blob media.rete --list --json
+rete blob https://host/media.rete a1b2c3d4 --offset 0 --length 4096 -o head.bin
+```
+
+### `rete export <file> [--format nq|ttl|trig|jsonld|hdt] [--graph G] [--subject S] [--predicate P] [--object O] [--sanitize-iris] [--no-prefixes] [--quoted-triple-syntax rdf12|rdf-star] [--compress none|zstd|gzip] [--compress-level N] [--in-memory] [--key FILE] [--allow-sealed]`
 Serialize the dataset, or a slice of it.
+
+A sealed file (`rete build --seal-key`) needs `--key FILE` (repeatable) to write its
+values as the original literals. Without a key the export fails, naming the key
+id; `--allow-sealed` writes the `rete:sealed` literals instead.
 
 Two formats keep every graph and are lossless round-trips:
 
@@ -1321,14 +1611,14 @@ Two edges worth knowing:
   RDF-star, and legal rete — has no RDF 1.2 spelling at all, so the export
   refuses it by name and points at `--quoted-triple-syntax rdf-star`, rather
   than writing a dump no parser will accept.
-- **Reading a dump back takes the matching input surface.** `rete build` and
-  `rete validate` accept the *same* `--quoted-triple-syntax` flag with the same
-  two values (see [above](#quoted-triple-syntax-on-input)), but their default is
-  `rdf-star`, not `rdf12` — so a default `--format trig` or `--format ttl` dump
-  containing triple terms needs `rete build --quoted-triple-syntax rdf12`. The
-  export says so on stderr when it writes one. `--format nq` round-trips with no
-  flag in either surface: that reader is rete's own tokenizer and takes both
-  spellings unconditionally.
+- **Reading a dump back.** `rete build` and `rete validate` accept the *same*
+  `--quoted-triple-syntax` flag with the same two values (see
+  [above](#quoted-triple-syntax-on-input)) and, since 0.8.0, the same default,
+  `rdf12`. So a default `--format trig` or `--format ttl` dump builds back into
+  the same graph with no flag. An `rdf-star` dump needs
+  `--quoted-triple-syntax rdf-star` on the way in, and the export says so on
+  stderr when it writes one. `--format nq` round-trips with no flag in either
+  surface: that reader is rete's own tokenizer and takes both spellings.
 
 `--format jsonld` and `--format hdt` have no term kind for a quoted triple at
 all and **refuse** a file that contains one, naming `--format trig`. They used
@@ -1633,7 +1923,7 @@ Evaluate a Basic Graph Pattern. Patterns are separated by ` . `, terms by spaces
 rete bgp data.rete "?x <http://ex/knows> ?y . ?y <http://ex/knows> ?z"
 ```
 
-### `rete sparql <file> ("<query>" | --query-file <path>) [--json] [--entail] [--union-default-graph] [--memory-budget-mb N]`
+### `rete sparql <file> ("<query>" | --query-file <path>) [--json] [--entail] [--union-default-graph] [--quoted-triple-syntax rdf12|rdf-star] [--memory-budget-mb N] [--max-rows-held N] [--max-fetch-mb N] [--timeout-s S] [--max-result-rows N]`
 Run SPARQL: `SELECT` / `ASK` / `CONSTRUCT` / `DESCRIBE`. With `--json`, emit
 standard SPARQL Results JSON (for `SELECT`/`ASK`). See [SPARQL support](sparql.md).
 
@@ -1673,6 +1963,24 @@ is merged in memory first, and a `materialized-union` hint on stderr says so.
 The same flag is on `rete sparql-url`, `rete federate` (each source) and
 `rete serve` (every query the endpoint answers). See
 [Union default graph](sparql.md#union-default-graph).
+
+`--quoted-triple-syntax rdf12|rdf-star` says how `<< s p o >>`, `~ r` and
+`{| … |}` in the query are read when it has no `VERSION` declaration, the way
+the same flag does for a Turtle input. The default, `rdf12`, is SPARQL 1.2: a
+reified triple, sugar for `?r rdf:reifies <<( s p o )>>`, which finds what a
+file built from RDF 1.2 input holds. `rdf-star` reads `<< s p o >>` as a quoted
+triple in subject position, which finds what a file built with
+`--quoted-triple-syntax rdf-star` holds. `VERSION "1.2"` or `VERSION "1.1"` at
+the top of the query chooses per query, and `<<( s p o )>>` is a triple term
+under both. The flag is on `rete sparql-url`, `rete federate`, `rete serve`
+(queries and updates) and `rete local query|update` too. See
+[SPARQL 1.2 and RDF-star](sparql.md#rdf-star).
+
+`--max-rows-held`, `--max-fetch-mb`, `--timeout-s` and `--max-result-rows` stop a
+query that would exhaust memory or run on, with an error that names the limit
+(`query budget exceeded: intermediate rows … > limit …`) instead of a killed
+process. None is set by default. Also on `rete sparql-url`. See
+[Query limits](sparql.md#limits).
 
 ```sh
 rete sparql data.rete "PREFIX e: <http://ex/> SELECT ?p (COUNT(?f) AS ?n) WHERE { ?p e:knows ?f } GROUP BY ?p"
@@ -1752,7 +2060,7 @@ out-of-memory kill at 16 GB to 876 s at 1.1 GB peak RSS, and a `CONTAINS` count
 over every title from 15.1 GB to 4.0 GB (the default budget, filled by the
 title dictionary chunks).
 
-### `rete serve <file> [--bind addr] [--token t] [--journal path] [--union-default-graph]`
+### `rete serve <file> [--bind addr] [--token t] [--journal path] [--union-default-graph] [--quoted-triple-syntax rdf12|rdf-star]`
 Serve one `.rete` — or a [manifest](manifest.md) of segments (`.json`), whose
 visible fold becomes the served state — as a live **SPARQL 1.1 Protocol
 endpoint — queries and SPARQL Update**. The base file is **never mutated**:
@@ -1805,6 +2113,18 @@ curl -s --data-urlencode 'query=SELECT * WHERE { ?s ?p ?o } LIMIT 5' http://127.
 curl -s --data-urlencode 'update=INSERT DATA { <http://ex/n1> <http://ex/note> "hello" }' http://127.0.0.1:7878/sparql
 curl -sO http://127.0.0.1:7878/snapshot.rete   # the updated companion .rete
 ```
+
+### `rete local <update|query|snapshot> <file> …`
+Edit a local `.rete` in place of serving it: several processes open the same
+base, each `update` is one SQLite transaction in `<file>.sqlite`, and `query`
+reads the base lazily with the committed edits on top, holding only the edits
+in memory. `snapshot -o out.rete` compiles the edited graph into a new file
+through the memory-bounded builder (never overwrites). `RETE_LOCAL_MAX_EDITS`
+(default 2,000,000) bounds the edits a sidecar holds. `update` and `query`
+take `--quoted-triple-syntax` as `rete sparql` does: by default `<< s p o >>`
+in an update is a SPARQL 1.2 reifier (a blank-node or named reifier plus its
+`rdf:reifies` triple), with `rdf-star` it is a quoted triple. Details, concurrency and
+measurements: [direct-open local editing](https://github.com/caviri/rete/blob/main/crates/rete-cli/README.md#direct-open-local-editing).
 
 ### `rete cost <file-or-url> ("<query>" | --query-file <path>) [--json] [--explain]`
 Preview the byte/range-request cost of a SPARQL query without evaluating it.
@@ -1900,6 +2220,27 @@ describing the summary stage, exactness, predicate when one is fixed, bytes
 fetched, request count, and `reads_index: false`. Other query shapes fail
 clearly; use `rete sparql` for full-index evaluation or `rete cost --explain` to
 inspect why a query is not summary-answerable yet.
+
+### `rete gql <source> ("<query>" | --query-file <path>) [--to-sparql|--explain] [--json] [--entail] [--union-default-graph] [--quoted-triple-syntax rdf12|rdf-star] [--memory-budget-mb N] [--max-rows-held N] [--max-fetch-mb N] [--timeout-s S] [--max-result-rows N]`
+Run a GQL (ISO/IEC 39075) read query: `MATCH … RETURN …`, with `OPTIONAL
+MATCH`, `LET`, `FILTER`, quantified edges, aggregates, `ORDER BY`,
+`OFFSET`/`LIMIT`, `UNION` and `USE <graph>`. The query is translated to SPARQL
+and evaluated like `rete sparql`. `<source>` is a local path or an `http(s)://`
+URL, which is read lazily as with `rete sparql-url`. `--to-sparql` prints the
+SPARQL and does not run it (`--explain` is the same flag). Every other option
+works as it does for `rete sparql`, the limits and `SERVICE` files included: a
+query past a limit stops with the same named error and exit code 1.
+
+Bare names are looked up in the file, by the IRI's local name. A label
+(`:Person`) is matched against its classes. An edge label or a property
+(`:knows`, `.name`) is matched against its predicates. A name that matches
+nothing, or several IRIs, is an error listing them. Write an IRI in backticks
+to use it as written. See [GQL](gql.md).
+
+```sh
+rete gql people.rete "MATCH (p:Person)-[:knows]->(f) RETURN p.name, count(f) AS n ORDER BY n DESC"
+rete gql people.rete "MATCH (a)-[:knows]->+(b) WHERE a = <http://ex/ada> RETURN DISTINCT b" --to-sparql
+```
 
 ### `rete cypher <file> ("<query>" | --query-file <path>) [--base <iri>] [--json]`
 Run a read-only **Cypher subset** (a prototype). The query is translated to an
@@ -2039,6 +2380,26 @@ rete reach deps.rete --predicate '<http://ex/dependsOn>' --seed '<http://ex/log4
 
 # Many seeds at once, in parallel:
 rete reach g.rete --predicate '<http://ex/knows>' --seeds-file seeds.txt --parallel --count
+```
+
+### `rete edges <file-or-url> [--predicate IRI…] [--graph IRI… | --union-default-graph] [--with-predicate] [--ids dense|dictionary] [--format csv|bin|npy] [-o PATH] [--nodes PATH] [--csr [--direction out|in] [--simple] [--index-width 32|64] [--indptr PATH]] [--query SPARQL | --query-file PATH] [--nulls error|keep|drop] [--chunk N] [--memory-budget-mb N] [--max-result-rows N] [--max-fetch-mb N] [--timeout-s S] [--max-rows-held N]`
+The graph as integers for numeric code: every triple whose object is a node, as
+`src,dst[,pred]` ids read from the index with no term decoded (CSV, raw `uint32`
+or a NumPy `.npy` of shape `(edges, columns)`). `--ids dense` numbers the nodes
+`0..n` and `--nodes` writes the map back; `--query` (or `--query-file`) takes
+the columns of a SELECT instead. `--csr` projects compressed sparse row arrays
+(`indptr` + `indices`), streaming directly from the file's `CSR_DATA` section
+when built with `rete build --csr` (or from sorted index tiles otherwise), with
+`--direction out|in`, `--simple` (deduplicated sorted rows), `--indptr <PATH>`
+(writes 64-bit `indptr` offsets to a separate file, required for `--csr --format
+npy`), and `--index-width 32|64` (`64` emits `uint64` neighbor `indices`
+matching `uint64` `indptr` for zero-copy Arrow / GraphBLAS
+ingestion). Works on a URL and prints the bytes and requests. See
+[The graph as integers](edges.md).
+
+```sh
+rete edges graph.rete --predicate http://xmlns.com/foaf/0.1/knows --format npy -o edges.npy --nodes nodes.npy
+rete edges graph.rete --csr --index-width 64 --format npy --indptr indptr.npy -o indices.npy
 ```
 
 ## Over HTTP
@@ -2300,7 +2661,7 @@ bound term is unknown, the index is skipped entirely and the result is empty.
 rete query-url https://host/data.rete --object '<http://ex/Dave>'
 ```
 
-### `rete sparql-url <url> ("<query>" | --query-file <path>) [--json] [--entail] [--union-default-graph] [--memory-budget-mb N]`
+### `rete sparql-url <url> ("<query>" | --query-file <path>) [--json] [--entail] [--union-default-graph] [--quoted-triple-syntax rdf12|rdf-star] [--memory-budget-mb N]`
 Run a full SPARQL query over HTTP with **lazy tile faulting** (tiled
 files): the open fetches the header, dictionary, pyramid, and the index's
 small tile directories; index tiles are then range-fetched only when the
@@ -2309,7 +2670,11 @@ tiles) rather than the whole index. A range failure mid-query is reported as
 an error, never as silently fewer rows. `--memory-budget-mb` bounds the
 block, dictionary and tile caches exactly as for `rete sparql`.
 `--union-default-graph` is as for `rete sparql`; on a quad-index file it fetches
-only the tiles the query routes to.
+only the tiles the query routes to. The exception is a small file: one of up to
+8 MiB (`RETE_HTTP_WHOLE_MB`, `0` = never) is fetched whole by the open, in two
+requests, and no query on it reads the network again. Those bytes count against
+`--max-fetch-mb`, so `--max-fetch-mb 0` stops such a query at once (see
+[Query limits](sparql.md#limits)).
 
 ```sh
 rete sparql-url https://host/data.rete \
@@ -2319,13 +2684,21 @@ rete sparql-url https://host/data.rete --query-file lookup.rq   # a long query
 
 ## Federation
 
-### `rete federate <sources…> (--query "<SPARQL>" | --query-file <path>) [--json] [--no-route] [--disjoint] [--union-default-graph]`
+### `rete federate <sources…> (--query "<SPARQL>" | --query-file <path>) [--json] [--no-route] [--disjoint] [--union-default-graph] [--quoted-triple-syntax rdf12|rdf-star] [--max-rows-held N] [--max-fetch-mb N] [--timeout-s S] [--max-result-rows N]`
 Run one SPARQL query across several `.rete` **sources** — local file paths and/or
 `http(s)://` URLs, mixed — and merge the results at the **term (string) level**:
-`SELECT` rows are unioned + deduped, `ASK` is OR'd across sources, `CONSTRUCT`
-triples are unioned + deduped. **Routing** (default on) reads each source's
+`SELECT` is a bag union (a source's own repeated rows are kept; the same row from
+several sources counts once under `DISTINCT`, as the sum under `--disjoint`, else as
+its largest count over the sources), `ASK` is OR'd across sources, `CONSTRUCT`
+triples are unioned (a set). **Routing** (default on) reads each source's
 predicate set from its summary (index never touched) and **prunes** sources whose
-predicates are disjoint from the query's; `--no-route` queries every source.
+predicates are disjoint from the query's; `--no-route` queries every source. The query limits (see
+[Query limits](sparql.md#limits)) bound the federation as a whole: `--timeout-s` is one
+deadline across the sources (each gets what is left, none starts after it), `--max-fetch-mb`
+one fetch budget (the bytes a source's open fetches count, checked after that source),
+and `--max-result-rows` and `--max-rows-held` also count the merged rows as they are
+absorbed. A budget run past fails the command with the same error and exit code 1 as
+`rete sparql`.
 Per-source diagnostics and the queried/pruned tally go to stderr.
 
 Each source opens the way a single-source query opens it: a URL **lazily**, as
@@ -2358,7 +2731,7 @@ rete federate data/opencitations/cites-2021.rete data/opencitations/cites-2024.r
 rete federate shard-*.rete --query-file lookup.rq --json    # the query from a file
 ```
 
-### `rete manifest <init|add|status|query|seal|compact>`
+### `rete manifest <init|add|status|query|seal|compact|migrate>`
 Manage a **writable logical graph** as an ordered log of immutable `.rete`
 segments plus tombstone (deletion) segments, described by a small JSON
 manifest — grow a dataset across sessions, delete/update quads, query it all
@@ -2376,11 +2749,28 @@ rete manifest seal   g.rete-manifest.json     # journal → segments (stop serve
 rete manifest compact g.rete-manifest.json    # the whole log → ONE fresh .rete
 ```
 
+Version 2 manifests (`init --manifest-version 2`, `migrate`, or any `s3://` URL)
+let several writers publish at once: every write is a conditional replacement
+of a small head file, takes `--request-id`, `--retries` and `--json`, and `add`
+and `seal` also take `--expected-revision`. `status` and `query` take
+`--revision` to read an older, immutable revision. The exit status tells the
+results apart: `0` committed, `10` already committed (the receipt is the
+original), `11` conflict. See [concurrent writers](manifest.md#concurrent-writers-version-2).
+
+```sh
+rete manifest init    g.rete-manifest.json base.rete --manifest-version 2
+rete manifest add     g.rete-manifest.json --adds delta.rete --expected-revision <id> --request-id job-17 --json
+rete manifest migrate g.rete-manifest.json    # version 1 -> 2, in place
+AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… RETE_S3_ENDPOINT=https://… \n  rete manifest add s3://bucket/graphs/g.rete-manifest.json --adds delta.rete
+```
+
 ## Exit codes
 
 - `0` — success.
 - `1` — runtime, data, or network failure: malformed RDF, a missing/corrupt or
   unsupported `.rete`, HTTP failure, ignored `Range`, or unsupported query input.
 - `2` — command-line usage error reported by Clap.
+- `10` and `11` — only `rete manifest` writes on a version-2 manifest: `10` the request id had already been committed (the receipt printed is the first one), `11` the head moved and the change cannot be merged automatically.
 - `3` — the command completed its requested check, but the graph failed it:
   SHACL non-conformance or reasoning incoherence.
+- `75` — `rete build --memory-budget-mb` stopped (a signal, an I/O error, a full disk) with a checkpoint kept; the last line says how to resume it (`--resume`).

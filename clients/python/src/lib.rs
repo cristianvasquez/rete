@@ -12,6 +12,9 @@
 //! and rete-core's `parallel` feature (rayon, off on Pyodide) spreads a build's
 //! sorts and compression and a query's dictionary decodes across the machine.
 
+mod edges;
+#[cfg(not(target_os = "emscripten"))]
+mod local;
 mod readers;
 
 #[cfg(not(target_os = "emscripten"))]
@@ -20,14 +23,15 @@ use std::sync::Arc;
 
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
-use rete_core::{
-    eval_query_with_warnings, results_envelope_json, schema_profile, validate_shacl, warnings_json,
-    BlockCacheReader, CountingReader, DataGraph, QueryOpts, RangeReader, Rete, ReteGraph,
-    ShaclShapes, DEFAULT_BLOCK,
-};
+use pyo3::types::{PyBool, PyBytes};
 #[cfg(not(target_os = "emscripten"))]
-use rete_core::{parse_sparql_json_results, Binding, ServiceClient};
+use rete_core::parse_sparql_json_results;
+use rete_core::{
+    eval_query_with_warnings, gql_to_sparql, results_envelope_json, schema_profile, validate_shacl,
+    warnings_json, Binding, BlockCacheReader, CountingReader, DataGraph, FederateOptions,
+    FileServices, QueryOpts, RangeReader, Rete, ReteGraph, ReteSource, ServiceClient, ShaclShapes,
+    DEFAULT_BLOCK,
+};
 
 #[cfg(not(target_os = "emscripten"))]
 use readers::HttpRangeReader;
@@ -98,6 +102,31 @@ impl ServiceClient for HttpServiceClient {
     }
 }
 
+/// The graph's `SERVICE` client: a registry of open graphs by IRI, falling
+/// back (natively) to SPARQL endpoints over HTTP. The registry is shared with
+/// the `Graph`, which fills it after the file is open.
+struct SharedServices(Arc<FileServices>);
+
+impl ServiceClient for SharedServices {
+    fn query(&self, endpoint: &str, query: &str) -> Result<Vec<Binding>, String> {
+        self.0.query(endpoint, query)
+    }
+
+    fn open_rete(&self, iri: &str) -> Result<Option<Arc<Rete>>, String> {
+        self.0.open_rete(iri)
+    }
+}
+
+fn attach_services(rete: &mut Rete) -> Arc<FileServices> {
+    #[cfg(not(target_os = "emscripten"))]
+    let endpoint: Option<Box<dyn ServiceClient>> = Some(Box::new(HttpServiceClient));
+    #[cfg(target_os = "emscripten")]
+    let endpoint: Option<Box<dyn ServiceClient>> = None;
+    let services = Arc::new(FileServices::new(endpoint));
+    rete.set_service_client(Box::new(SharedServices(services.clone())));
+    services
+}
+
 /// Block size for the read-through cache over remote/lazy readers, auto-tuned
 /// from the file size (same policy as the playground).
 fn auto_block(len: u64) -> u64 {
@@ -112,26 +141,149 @@ fn auto_block(len: u64) -> u64 {
     mult * DEFAULT_BLOCK
 }
 
+pyo3::create_exception!(
+    rete_graph,
+    BusyError,
+    PyRuntimeError,
+    "Another process held the local write lock for the whole 5 s wait; retry."
+);
+
+pyo3::create_exception!(
+    rete_graph,
+    QueryBudgetError,
+    PyValueError,
+    "A query, edge call or federation ran past one of its limits (limits=). \
+     Nothing is returned in part. A ValueError, as the edge calls always raised, \
+     but a class of its own: catch it before ValueError to tell a spent budget \
+     from a query that does not parse. Has .budget (the limits key), .limit and \
+     .reached (seconds for timeout)."
+);
+
+/// A spent budget as [`QueryBudgetError`], carrying which limit, its value and
+/// the amount reached.
+pub(crate) fn budget_err(b: rete_core::BudgetExceeded) -> PyErr {
+    use rete_core::Budget;
+    let (key, scale) = match b.budget {
+        Budget::IntermediateRows => ("max_rows_held", 1.0),
+        Budget::FetchedBytes => ("max_fetch_bytes", 1.0),
+        Budget::ElapsedMs => ("timeout", 0.001),
+        Budget::ResultRows => ("max_result_rows", 1.0),
+    };
+    let err = QueryBudgetError::new_err(b.to_string());
+    Python::attach(|py| {
+        let value = err.value(py);
+        let number = |n: u64| -> Py<PyAny> {
+            if scale == 1.0 {
+                n.into_pyobject(py).map(|o| o.into_any().unbind()).unwrap()
+            } else {
+                (n as f64 * scale)
+                    .into_pyobject(py)
+                    .map(|o| o.into_any().unbind())
+                    .unwrap()
+            }
+        };
+        // Attributes are a convenience: a failure to set one never hides the error.
+        let _ = value.setattr("budget", key);
+        let _ = value.setattr("limit", number(b.limit));
+        let _ = value.setattr("reached", number(b.reached));
+    });
+    err
+}
+
+pyo3::create_exception!(
+    rete_graph,
+    EditLimitError,
+    PyRuntimeError,
+    "The local sidecar holds more edited quads than RETE_LOCAL_MAX_EDITS allows;      compile them with LocalGraph.export() and edit that file."
+);
+
+fn hex16(bytes: &[u8; 16]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn runtime_err<E: std::fmt::Display>(e: E) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
+}
+
+/// Give a graph its seal keys (64 hex characters each), matched by key id to
+/// the slots of the file. They belong to this graph alone.
+fn attach_keys(rete: &Rete, keys: Option<Vec<String>>) -> PyResult<()> {
+    let keys = keys
+        .unwrap_or_default()
+        .iter()
+        .map(|k| parse_seal_key(k))
+        .collect::<PyResult<Vec<_>>>()?;
+    if keys.is_empty() {
+        return Ok(());
+    }
+    rete.set_seal_keys(&keys).map_err(runtime_err)
+}
+
+/// The age identities of an open, from the strings Python passes:
+/// `AGE-SECRET-KEY-1...` lines (the text of an identity file works too) and a
+/// passphrase. They are used for this open alone.
+fn age_identities(
+    identity: Option<Vec<String>>,
+    passphrase: Option<String>,
+) -> PyResult<Option<rete_core::age::Identities>> {
+    let mut ids = rete_core::age::Identities::new();
+    for text in identity.unwrap_or_default() {
+        ids.add_identity_file(&text)
+            .map_err(PyValueError::new_err)?;
+    }
+    if let Some(p) = passphrase.filter(|p| !p.is_empty()) {
+        ids.add_passphrase(p);
+    }
+    Ok((!ids.is_empty()).then_some(ids))
 }
 
 /// Open a reader lazily: header + dictionary/index directories now, tile
 /// payloads faulted in per query — the same path the playground's remote mode
 /// uses, so a selective query over a multi-GB file fetches only KBs.
-fn open_lazy(reader: AnyReader) -> PyResult<Graph> {
-    let file_len = reader.len();
+///
+/// An age-encrypted file is decrypted BELOW the block cache (a block is then a
+/// span of plaintext chunks), and what `counting` sees is the ciphertext the
+/// network or disk returned.
+fn open_lazy(
+    reader: AnyReader,
+    keys: Option<Vec<String>>,
+    ids: Option<rete_core::age::Identities>,
+) -> PyResult<Graph> {
+    use rete_core::age;
+    let head = reader
+        .read_at(0, reader.len().min(age::MAGIC.len() as u64))
+        .map_err(runtime_err)?;
+    let kind = age::detect(&head);
+    if kind == age::Detect::Armored {
+        return Err(runtime_err(age::AgeError::Armored));
+    }
     let counting = Arc::new(CountingReader::new(reader));
-    let cached = Arc::new(BlockCacheReader::new(
-        counting.clone(),
-        auto_block(file_len),
-    ));
     #[allow(unused_mut)]
-    let mut rete = Rete::open_ranged_lazy(cached).map_err(runtime_err)?;
-    #[cfg(not(target_os = "emscripten"))]
-    rete.set_service_client(Box::new(HttpServiceClient));
+    let (mut rete, file_len) = if kind == age::Detect::Age {
+        let plain = age::AgeReader::open(counting.clone(), &ids.unwrap_or_default())
+            .map_err(runtime_err)?;
+        let file_len = plain.len();
+        let cached = Arc::new(BlockCacheReader::new(plain, auto_block(file_len)));
+        (
+            Rete::open_ranged_lazy(cached).map_err(runtime_err)?,
+            file_len,
+        )
+    } else {
+        let file_len = counting.len();
+        let cached = Arc::new(BlockCacheReader::new(
+            counting.clone(),
+            auto_block(file_len),
+        ));
+        (
+            Rete::open_ranged_lazy(cached).map_err(runtime_err)?,
+            file_len,
+        )
+    };
+    attach_keys(&rete, keys)?;
+    let services = attach_services(&mut rete);
     Ok(Graph {
-        rete,
+        rete: Arc::new(rete),
+        services,
         reader: Some(counting),
         file_len,
     })
@@ -141,7 +293,10 @@ fn open_lazy(reader: AnyReader) -> PyResult<Graph> {
 /// decoded dictionary chunks, faulted index tiles, and the block cache.
 #[pyclass(module = "rete_graph")]
 struct Graph {
-    rete: Rete,
+    rete: Arc<Rete>,
+    /// What `SERVICE <iri>` can reach: open graphs registered under an IRI
+    /// (see `register_service`), and, natively, SPARQL endpoints over HTTP.
+    services: Arc<FileServices>,
     /// Counts PHYSICAL range fetches for lazy opens (`None` for in-memory).
     reader: Option<Arc<CountingReader<AnyReader>>>,
     file_len: u64,
@@ -151,6 +306,10 @@ impl Graph {
     /// Turn a partial lazy fetch into a hard error: results computed over
     /// silently-incomplete data must never reach the caller.
     fn incomplete_guard(&self) -> PyResult<()> {
+        // A sealed item that did not open is an error that names it.
+        if let Some(e) = self.rete.dictionary().blobs().and_then(|b| b.take_error()) {
+            return Err(PyRuntimeError::new_err(e));
+        }
         if self.rete.index_incomplete() {
             return Err(PyRuntimeError::new_err(
                 "a range fetch failed mid-query; refusing to return incomplete results — retry",
@@ -171,6 +330,13 @@ impl Graph {
 
 #[pymethods]
 impl Graph {
+    /// Answer `SERVICE <iri> { … }` in this graph's queries with `graph`, an
+    /// open graph. The IRI is only a name. Replaces an earlier registration;
+    /// the registration lasts as long as this graph.
+    fn register_service(&self, py: Python<'_>, iri: &str, graph: Py<Graph>) {
+        self.services.register(iri, graph.borrow(py).rete.clone());
+    }
+
     /// Validate the graph against SHACL Core shapes written in Turtle.
     /// Lazy-aware: over the default graph only the shapes' targets are
     /// fetched (the index is consulted in place); a named `graph` view
@@ -206,14 +372,36 @@ impl Graph {
     /// the Python wrapper parses it into values. `reason=True` turns on OWL 2
     /// QL entailment by query rewriting; `union_default_graph=True` lets a
     /// pattern outside `GRAPH` match every graph (see `QueryOpts`).
-    #[pyo3(signature = (query, *, reason=false, union_default_graph=false))]
+    /// `quoted_triple_syntax` is how `<< s p o >>` in a query without a `VERSION`
+    /// is read: `"rdf12"` (the default: a SPARQL 1.2 reifier) or `"rdf-star"`.
+    ///
+    /// `services={iri: graph}` registers open graphs for this and later
+    /// queries: `SERVICE <iri> { … }` is then answered by that graph, joined
+    /// on terms (the two files' dictionaries differ), with no server. See
+    /// `register_service`.
+    ///
+    /// `max_rows_held`, `max_fetch_bytes`, `timeout` (seconds) and
+    /// `max_result_rows` bound the query as the edge calls' `limits` do; one
+    /// run past stops it with `QueryBudgetError` and returns nothing in part.
+    #[pyo3(signature = (query, *, reason=false, union_default_graph=false, services=None, quoted_triple_syntax="", max_rows_held=None, max_fetch_bytes=None, timeout=None, max_result_rows=None))]
+    #[allow(clippy::too_many_arguments)]
     fn query(
         &self,
         py: Python<'_>,
         query: &str,
         reason: bool,
         union_default_graph: bool,
+        services: Option<std::collections::HashMap<String, Py<Graph>>>,
+        quoted_triple_syntax: &str,
+        max_rows_held: Option<u64>,
+        max_fetch_bytes: Option<u64>,
+        timeout: Option<f64>,
+        max_result_rows: Option<u64>,
     ) -> PyResult<String> {
+        let surface = quoted_triple_surface(quoted_triple_syntax)?;
+        for (iri, g) in services.into_iter().flatten() {
+            self.services.register(&iri, g.borrow(py).rete.clone());
+        }
         self.fresh_verdict();
         // Evaluation stays on this thread (detach only releases the GIL),
         // which is what the engine's thread-local diagnostics need.
@@ -222,10 +410,15 @@ impl Graph {
                 let opts = QueryOpts {
                     reason,
                     union_default_graph,
+                    quoted_triple_syntax: surface,
+                    limits: edges::limits(max_rows_held, max_fetch_bytes, timeout, max_result_rows),
                 };
                 eval_query_with_warnings(&self.rete, query, opts)
             })
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(|e| match e {
+                rete_core::SparqlError::Budget(b) => budget_err(b),
+                e => PyValueError::new_err(e.to_string()),
+            })?;
         self.incomplete_guard()?;
         let mut extra = format!(r#","schemaVersion":{JSON_SCHEMA_VERSION}"#);
         // FILTER type errors (CONTAINS on an IRI, …): an optional member, only
@@ -235,6 +428,18 @@ impl Graph {
             extra.push_str(&warnings_json(&warnings));
         }
         Ok(results_envelope_json(&out, &extra))
+    }
+
+    /// Translate a GQL read query (`MATCH … RETURN …`) to SPARQL, resolving
+    /// its bare names against this file. The Python wrapper's `gql()` runs the
+    /// result through `query()`.
+    fn gql_to_sparql(&self, py: Python<'_>, query: &str) -> PyResult<String> {
+        self.fresh_verdict();
+        let out = py
+            .detach(|| gql_to_sparql(&self.rete, query))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        self.incomplete_guard()?;
+        Ok(out)
     }
 
     /// One bounded slice of a lazy triple dump — the primitive the pure-Python
@@ -287,15 +492,20 @@ impl Graph {
     }
 
     /// Header summary as JSON:
-    /// `{"quads": N, "terms": N, "pyramidLevels": N, "namedGraphs": N}`.
+    /// `{"quads": N, "terms": N, "pyramidLevels": N, "namedGraphs": N,
+    /// "contentHash": "…", "viewId": "…"}`. On a local snapshot with edits
+    /// `quads` and `terms` count the edited view, `contentHash` is still the
+    /// base file's and `viewId` names the view.
     fn info(&self) -> String {
         let h = self.rete.header();
         format!(
-            r#"{{"schemaVersion":{JSON_SCHEMA_VERSION},"quads":{},"terms":{},"pyramidLevels":{},"namedGraphs":{}}}"#,
+            r#"{{"schemaVersion":{JSON_SCHEMA_VERSION},"quads":{},"terms":{},"pyramidLevels":{},"namedGraphs":{},"contentHash":"{}","viewId":"{}"}}"#,
             h.quad_count,
             h.term_count,
             h.pyramid_levels,
-            self.rete.graph_names().len()
+            self.rete.graph_names().len(),
+            hex16(&h.content_hash),
+            hex16(&self.rete.view_id()),
         )
     }
 
@@ -359,14 +569,18 @@ impl Graph {
         )
     }
 
-    /// The file's content hash (blake3-16, hex) — a stable cache key.
+    /// The hash of the file's bytes (blake3-16, hex). A local snapshot with
+    /// edits still answers with its base file's: the edits are not bytes of
+    /// any file. Key a cache on [`view_id`](Self::view_id).
     fn content_hash(&self) -> String {
-        self.rete
-            .header()
-            .content_hash
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        hex16(&self.rete.header().content_hash)
+    }
+
+    /// What identifies the graph this handle shows (32 hex digits): the
+    /// content hash for a file, and for a local snapshot with edits a hash of
+    /// the base's content hash and the committed edits. See `Rete::view_id`.
+    fn view_id(&self) -> String {
+        hex16(&self.rete.view_id())
     }
 
     /// The embedded Dataset Card JSON, or `None` when the file carries none.
@@ -405,6 +619,193 @@ impl Graph {
         self.rete.header().term_count
     }
 
+    // --- the graph as integers -----------------------------------------
+    //
+    // Arrays cross as little-endian `u32` bytes (see `edges.rs`); the pure-Python
+    // layer turns them into numpy arrays or memoryviews.
+
+    /// How many nodes the file numbers: the file's node ids are
+    /// `0..node_count`.
+    #[getter]
+    fn node_count(&self) -> u32 {
+        self.rete.dictionary().node_count()
+    }
+
+    /// The edges as integer columns: `(src, dst, pred, nodes, node_count,
+    /// missing_predicates, sorted_by_source)`, the arrays as `u32` bytes. See
+    /// `rete_core::edges`. `graph` is a list of named graphs, `union_default_graph`
+    /// the default graph merged with all of them; neither: the default graph.
+    #[pyo3(signature = (*, predicates=Vec::new(), graph=None, union_default_graph=false,
+                        with_predicate=false, dense=true, max_rows_held=None,
+                        max_fetch_bytes=None, timeout=None, max_result_rows=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn edges_raw<'py>(
+        &self,
+        py: Python<'py>,
+        predicates: Vec<String>,
+        graph: Option<Vec<String>>,
+        union_default_graph: bool,
+        with_predicate: bool,
+        dense: bool,
+        max_rows_held: Option<u64>,
+        max_fetch_bytes: Option<u64>,
+        timeout: Option<f64>,
+        max_result_rows: Option<u64>,
+    ) -> PyResult<edges::EdgesOut<'py>> {
+        let spec = edges::spec(
+            predicates,
+            edges::scope(graph, union_default_graph)?,
+            with_predicate,
+            edges::limits(max_rows_held, max_fetch_bytes, timeout, max_result_rows),
+        );
+        self.fresh_verdict();
+        let e = py
+            .detach(|| rete_core::edges::edges(&self.rete, &spec, edges::ids_space(dense)))
+            .map_err(edges::err)?;
+        self.incomplete_guard()?;
+        Ok(edges::edges_out(py, e, with_predicate))
+    }
+
+    /// A chunked read of the same edges (an `EdgeStream`): for a graph that
+    /// should not be held whole. Dense numbering reads the index twice.
+    #[pyo3(signature = (*, predicates=Vec::new(), graph=None, union_default_graph=false,
+                        with_predicate=false, dense=true, max_rows_held=None,
+                        max_fetch_bytes=None, timeout=None, max_result_rows=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn edge_stream(
+        &self,
+        py: Python<'_>,
+        predicates: Vec<String>,
+        graph: Option<Vec<String>>,
+        union_default_graph: bool,
+        with_predicate: bool,
+        dense: bool,
+        max_rows_held: Option<u64>,
+        max_fetch_bytes: Option<u64>,
+        timeout: Option<f64>,
+        max_result_rows: Option<u64>,
+    ) -> PyResult<edges::EdgeStream> {
+        let spec = edges::spec(
+            predicates,
+            edges::scope(graph, union_default_graph)?,
+            with_predicate,
+            edges::limits(max_rows_held, max_fetch_bytes, timeout, max_result_rows),
+        );
+        self.fresh_verdict();
+        let s = edges::EdgeStream::new(py, self.rete.clone(), spec, dense)?;
+        self.incomplete_guard()?;
+        Ok(s)
+    }
+
+    /// The graph as a CSR (a `CsrHandle`): row offsets and the other end of
+    /// each edge, built from `CSR_DATA` or the index without a comparison sort.
+    #[pyo3(signature = (*, predicates=Vec::new(), graph=None, union_default_graph=false,
+                        dense=true, direction="out", simple=false, index_width=32,
+                        max_rows_held=None, max_fetch_bytes=None, timeout=None,
+                        max_result_rows=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn csr_raw(
+        &self,
+        py: Python<'_>,
+        predicates: Vec<String>,
+        graph: Option<Vec<String>>,
+        union_default_graph: bool,
+        dense: bool,
+        direction: &str,
+        simple: bool,
+        index_width: u8,
+        max_rows_held: Option<u64>,
+        max_fetch_bytes: Option<u64>,
+        timeout: Option<f64>,
+        max_result_rows: Option<u64>,
+    ) -> PyResult<edges::CsrHandle> {
+        if index_width != 32 && index_width != 64 {
+            return Err(PyValueError::new_err(format!(
+                "index_width must be 32 or 64, not {index_width}"
+            )));
+        }
+        let spec = edges::spec(
+            predicates,
+            edges::scope(graph, union_default_graph)?,
+            false,
+            edges::limits(max_rows_held, max_fetch_bytes, timeout, max_result_rows),
+        );
+        let opts = edges::csr_opts(dense, direction, simple)?;
+        self.fresh_verdict();
+        let csr = py
+            .detach(|| {
+                if index_width == 64 {
+                    rete_core::edges::csr_u64(&self.rete, &spec, opts).map(edges::CsrInner::U64)
+                } else {
+                    rete_core::edges::csr(&self.rete, &spec, opts).map(edges::CsrInner::U32)
+                }
+            })
+            .map_err(edges::err)?;
+        self.incomplete_guard()?;
+        Ok(edges::CsrHandle { csr })
+    }
+
+    /// The columns of a SELECT as node ids: `(vars, columns, nodes,
+    /// node_count, query_rows, nulls)`. See `rete_core::edges::query_edges`.
+    #[pyo3(signature = (query, *, vars=Vec::new(), nulls="error", dense=true, reason=false,
+                        union_default_graph=false, max_rows_held=None, max_fetch_bytes=None,
+                        timeout=None, max_result_rows=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_edges_raw<'py>(
+        &self,
+        py: Python<'py>,
+        query: &str,
+        vars: Vec<String>,
+        nulls: &str,
+        dense: bool,
+        reason: bool,
+        union_default_graph: bool,
+        max_rows_held: Option<u64>,
+        max_fetch_bytes: Option<u64>,
+        timeout: Option<f64>,
+        max_result_rows: Option<u64>,
+    ) -> PyResult<edges::QueryOut<'py>> {
+        let opts = QueryOpts {
+            reason,
+            union_default_graph,
+            limits: edges::limits(max_rows_held, max_fetch_bytes, timeout, max_result_rows),
+            ..QueryOpts::default()
+        };
+        let out = edges::query(py, &self.rete, query, vars, nulls, dense, opts)?;
+        self.incomplete_guard()?;
+        Ok(out)
+    }
+
+    /// The terms of these node ids (file ids, `u32` bytes), `None` for an id
+    /// the file does not have. Only the dictionary chunks the ids are in are
+    /// read.
+    #[pyo3(signature = (ids, *, max_fetch_bytes=None, timeout=None))]
+    fn node_terms(
+        &self,
+        py: Python<'_>,
+        ids: &[u8],
+        max_fetch_bytes: Option<u64>,
+        timeout: Option<f64>,
+    ) -> PyResult<Vec<Option<String>>> {
+        let ids = edges::ids_of(ids)?;
+        let limits = edges::limits(None, max_fetch_bytes, timeout, None);
+        self.fresh_verdict();
+        let out = py
+            .detach(|| rete_core::edges::node_terms(&self.rete, &ids, limits))
+            .map_err(edges::err)?;
+        self.incomplete_guard()?;
+        Ok(out)
+    }
+
+    /// The terms of these predicate ids (1-based, `u32` bytes).
+    fn predicate_terms(&self, py: Python<'_>, ids: &[u8]) -> PyResult<Vec<Option<String>>> {
+        let ids = edges::ids_of(ids)?;
+        self.fresh_verdict();
+        let out = py.detach(|| rete_core::edges::predicate_terms(&self.rete, &ids));
+        self.incomplete_guard()?;
+        Ok(out)
+    }
+
     fn __repr__(&self) -> String {
         let h = self.rete.header();
         format!(
@@ -416,10 +817,18 @@ impl Graph {
 
 /// Open a local `.rete` file lazily (positional reads; no whole-file load).
 #[pyfunction]
-fn open_path(py: Python<'_>, path: String) -> PyResult<Graph> {
+#[pyo3(signature = (path, keys=None, identity=None, passphrase=None))]
+fn open_path(
+    py: Python<'_>,
+    path: String,
+    keys: Option<Vec<String>>,
+    identity: Option<Vec<String>>,
+    passphrase: Option<String>,
+) -> PyResult<Graph> {
+    let ids = age_identities(identity, passphrase)?;
     py.detach(|| {
         let reader = LocalRangeReader::open(&path).map_err(runtime_err)?;
-        open_lazy(AnyReader::Local(reader))
+        open_lazy(AnyReader::Local(reader), keys, ids)
     })
 }
 
@@ -429,32 +838,47 @@ fn open_path(py: Python<'_>, path: String) -> PyResult<Graph> {
 /// build's `open()` routes URLs through the sync-XHR Python reader instead.
 #[cfg(not(target_os = "emscripten"))]
 #[pyfunction]
-#[pyo3(signature = (url, headers=None))]
+#[pyo3(signature = (url, headers=None, keys=None, identity=None, passphrase=None))]
 fn open_url(
     py: Python<'_>,
     url: String,
     headers: Option<std::collections::HashMap<String, String>>,
+    keys: Option<Vec<String>>,
+    identity: Option<Vec<String>>,
+    passphrase: Option<String>,
 ) -> PyResult<Graph> {
+    let ids = age_identities(identity, passphrase)?;
     let headers: Vec<(String, String)> =
         headers.map(|h| h.into_iter().collect()).unwrap_or_default();
     py.detach(|| {
         let policy = rete_core::http::FetchPolicy::from_env();
         let reader =
             HttpRangeReader::open_with_headers(&url, headers, policy).map_err(runtime_err)?;
-        open_lazy(AnyReader::Http(reader))
+        open_lazy(AnyReader::Http(reader), keys, ids)
     })
 }
 
 /// Open a `.rete` image held in memory (eager: sections decode now).
 #[pyfunction]
-fn open_bytes(py: Python<'_>, data: Vec<u8>) -> PyResult<Graph> {
+#[pyo3(signature = (data, keys=None, identity=None, passphrase=None))]
+fn open_bytes(
+    py: Python<'_>,
+    data: Vec<u8>,
+    keys: Option<Vec<String>>,
+    identity: Option<Vec<String>>,
+    passphrase: Option<String>,
+) -> PyResult<Graph> {
+    let ids = age_identities(identity, passphrase)?;
     py.detach(|| {
+        // An age image is decrypted into memory, with these identities alone.
         #[allow(unused_mut)]
-        let mut rete = Rete::open(&data).map_err(runtime_err)?;
-        #[cfg(not(target_os = "emscripten"))]
-        rete.set_service_client(Box::new(HttpServiceClient));
+        let mut rete =
+            rete_core::age::with_identities(ids, || Rete::open(&data)).map_err(runtime_err)?;
+        attach_keys(&rete, keys)?;
+        let services = attach_services(&mut rete);
         Ok(Graph {
-            rete,
+            rete: Arc::new(rete),
+            services,
             reader: None,
             file_len: data.len() as u64,
         })
@@ -465,13 +889,21 @@ fn open_bytes(py: Python<'_>, data: Vec<u8>) -> PyResult<Graph> {
 /// length (`len()` method or `__len__`). Backed by fsspec, this reaches any
 /// authenticated store (S3, GCS, Azure) with zero code here.
 #[pyfunction]
-fn open_reader(py: Python<'_>, obj: Py<PyAny>) -> PyResult<Graph> {
+#[pyo3(signature = (obj, keys=None, identity=None, passphrase=None))]
+fn open_reader(
+    py: Python<'_>,
+    obj: Py<PyAny>,
+    keys: Option<Vec<String>>,
+    identity: Option<Vec<String>>,
+    passphrase: Option<String>,
+) -> PyResult<Graph> {
+    let ids = age_identities(identity, passphrase)?;
     let reader = PyRangeReader::new(py, obj)?;
-    py.detach(|| open_lazy(AnyReader::Py(reader)))
+    py.detach(|| open_lazy(AnyReader::Py(reader), keys, ids))
 }
 
-/// The `quoted_triple_syntax` argument: `"rdf-star"` (or `""`, the default) or
-/// `"rdf12"` — the vocabulary of `rete build --quoted-triple-syntax`. Anything
+/// The `quoted_triple_syntax` argument: `"rdf12"` (or `""`, the default) or
+/// `"rdf-star"` — the vocabulary of `rete build --quoted-triple-syntax`. Anything
 /// else is refused by name rather than read as the default.
 fn quoted_triple_surface(syntax: &str) -> PyResult<rete_core::ingest::QuotedTripleSurface> {
     if syntax.is_empty() {
@@ -479,7 +911,7 @@ fn quoted_triple_surface(syntax: &str) -> PyResult<rete_core::ingest::QuotedTrip
     }
     rete_core::ingest::QuotedTripleSurface::parse(syntax).ok_or_else(|| {
         PyValueError::new_err(format!(
-            "unknown quoted_triple_syntax {syntax:?} (expected \"rdf-star\" or \"rdf12\")"
+            "unknown quoted_triple_syntax {syntax:?} (expected \"rdf12\" or \"rdf-star\")"
         ))
     })
 }
@@ -548,6 +980,18 @@ fn parse_source(
     }
 }
 
+/// The warning to show for RDF text read under the default RDF 1.2 surface that
+/// uses `<< s p o >>` and carries no `VERSION` directive — or `None`. The Python
+/// layer calls it only when `quoted_triple_syntax` was not given.
+#[pyfunction]
+fn reifier_notice(source: &Bound<'_, PyAny>) -> PyResult<Option<&'static str>> {
+    let text = match Source::extract(source)? {
+        Source::Text(t) => t,
+        Source::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
+    };
+    Ok(rete_core::ingest::reifier_notice(&text).then_some(rete_core::ingest::RDF12_REIFIER_NOTICE))
+}
+
 /// A quoted-triple token rewritten into the RDF 1.2 triple-term surface
 /// `<<( s p o )>>` (nested object terms too), the token unchanged when it is
 /// not a quoted triple, or `None` when RDF 1.2 has no spelling for it (a
@@ -577,6 +1021,8 @@ fn finish_build(
     pyramid_algo: Option<&str>,
     read: u64,
     run: Option<serde_json::Value>,
+    blobs: Option<usize>,
+    seal: Option<&rete_core::seal::SealPlan>,
 ) -> PyResult<Vec<u8>> {
     use rete_core::build_record as br;
     let record = br::to_json(
@@ -593,11 +1039,18 @@ fn finish_build(
                 no_pyramid: no_pyramid.unwrap_or(false),
                 text_index,
                 pyramid_algo: pyramid_algo.map(str::to_string),
+                blobs: blobs.map(|n| n as u64),
+                seal: seal.map(|p| p.slots()).unwrap_or_default(),
                 ..Default::default()
             },
             inputs: sources
                 .iter()
-                .map(|(name, format, data)| br::Input::from_bytes(name, format, data))
+                .map(
+                    |(name, format, data)| match seal.and_then(|p| p.first_key()) {
+                        Some(k) => br::Input::from_bytes_sealed(name, format, data, k),
+                        None => br::Input::from_bytes(name, format, data),
+                    },
+                )
                 .collect(),
             // What the parser handed over: the record's duplicates dropped are
             // this less the unique count.
@@ -688,16 +1141,21 @@ fn run_block(
 /// Build a complete `.rete` file image from RDF text (or bytes). `format` is
 /// `"nt"`, `"nq"` (named graphs become a dataset), `"ttl"`, `"trig"`,
 /// `"rdfxml"` or `"jelly"` (binary, so `text` must then be `bytes`);
-/// `quoted_triple_syntax` is how Turtle/TriG `<< … >>` is read.
+/// `quoted_triple_syntax` is how Turtle/TriG `<< … >>` is read (`""`: RDF 1.2);
+/// `blobs` is `rete build --blobs[=MIN]` (see [`blobs_arg`]).
 #[pyfunction]
-#[pyo3(signature = (text, format="nt", quoted_triple_syntax="rdf-star"))]
+#[pyo3(signature = (text, format="nt", quoted_triple_syntax="", blobs=None, seal_key=None))]
 fn build(
     py: Python<'_>,
     text: &Bound<'_, PyAny>,
     format: &str,
     quoted_triple_syntax: &str,
+    blobs: Option<&Bound<'_, PyAny>>,
+    seal_key: Option<String>,
 ) -> PyResult<Py<PyBytes>> {
     let text = Source::extract(text)?;
+    let blobs = blobs_arg(blobs)?;
+    let seal = seal_key_arg(seal_key)?;
     let bytes = py.detach(|| -> PyResult<Vec<u8>> {
         let collector = rete_core::build_trace::Collector::start();
         let started = std::time::Instant::now();
@@ -709,7 +1167,14 @@ fn build(
         }
         rete_core::build_trace::lap(rete_core::build_trace::Phase::Parse);
         let read = quads.len() as u64;
-        let (bytes, stats) = rete_core::ingest::assemble_dataset_quad(quads, &[]);
+        let opts = rete_core::ingest::AssembleOptions {
+            blobs,
+            seal: seal.as_ref(),
+            ..rete_core::ingest::AssembleOptions::bindings()
+        };
+        let (bytes, stats) =
+            rete_core::ingest::assemble_dataset_checked(quads, &opts, |_, _| Vec::new())
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
         finish_build(
             bytes,
             &stats,
@@ -720,9 +1185,47 @@ fn build(
             Some("louvain"),
             read,
             run_block(started, &collector),
+            blobs,
+            seal.as_ref(),
         )
     })?;
     Ok(PyBytes::new(py, &bytes).unbind())
+}
+
+/// The `seal_key` argument of the builders: 64 hex characters, or nothing.
+fn seal_key_arg(k: Option<String>) -> PyResult<Option<rete_core::seal::SealPlan>> {
+    k.map(|spec| rete_core::seal::SealPlan::from_spec(&spec).map_err(PyValueError::new_err))
+        .transpose()
+}
+
+fn parse_seal_key(h: &str) -> PyResult<rete_core::seal::SealKey> {
+    rete_core::seal::SealKey::from_file_bytes(h.as_bytes())
+        .map_err(|_| PyValueError::new_err("a seal key is 64 hex characters"))
+}
+
+/// The `blobs` argument of [`build`] and [`build_dataset`]:
+/// `rete build --blobs[=MIN]`. `None` or `False` writes no blob section;
+/// `True` stores every `xsd:base64Binary` object of at least
+/// [`rete_core::blob::DEFAULT_MIN`] decoded bytes (16 KiB) once, raw, in the
+/// blob section; an `int` sets that threshold in bytes (at least 1).
+fn blobs_arg(v: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
+    let Some(v) = v.filter(|v| !v.is_none()) else {
+        return Ok(None);
+    };
+    if v.is_instance_of::<PyBool>() {
+        return Ok(v.extract::<bool>()?.then_some(rete_core::blob::DEFAULT_MIN));
+    }
+    match v.extract::<i64>() {
+        Ok(n) if n >= 1 => usize::try_from(n)
+            .map(Some)
+            .map_err(|_| PyValueError::new_err(format!("blobs={n} is too large"))),
+        Ok(n) => Err(PyValueError::new_err(format!(
+            "blobs={n}: the threshold is a number of bytes, at least 1"
+        ))),
+        Err(_) => Err(PyTypeError::new_err(
+            "blobs must be True, False or a number of bytes",
+        )),
+    }
 }
 
 /// The build record (JSON text) of a `.rete` image, or `None` when it carries
@@ -820,7 +1323,7 @@ fn curated_for_derivation(
 // options struct here would only move the same list one level down.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (sources, card=None, pyramid=true, pyramid_algo="louvain", text_index=false, type_predicate=None, derive_card=false))]
+#[pyo3(signature = (sources, card=None, pyramid=true, pyramid_algo="louvain", text_index=false, type_predicate=None, derive_card=false, blobs=None, seal_key=None))]
 fn build_dataset(
     py: Python<'_>,
     sources: Vec<(Bound<'_, PyAny>, String, String, Option<String>)>,
@@ -830,7 +1333,11 @@ fn build_dataset(
     text_index: bool,
     type_predicate: Option<String>,
     derive_card: bool,
+    blobs: Option<&Bound<'_, PyAny>>,
+    seal_key: Option<String>,
 ) -> PyResult<(Py<PyBytes>, String)> {
+    let blobs = blobs_arg(blobs)?;
+    let seal = seal_key_arg(seal_key)?;
     let algo = rete_core::PyramidAlgo::from_cli(pyramid_algo).ok_or_else(|| {
         PyValueError::new_err(format!(
             "unknown pyramid_algo {pyramid_algo:?} (expected \"louvain\" or \"types\")"
@@ -893,14 +1400,20 @@ fn build_dataset(
             })
             .collect();
         let read = quads.len() as u64;
+        let scope = text_index.then(rete_core::text_index::TextIndexScope::default);
+        let opts = rete_core::ingest::AssembleOptions {
+            with_pyramid: pyramid,
+            with_text_index: text_index,
+            text_index_scope: scope.as_ref(),
+            type_override: type_predicate.as_deref(),
+            algo,
+            blobs,
+            seal: seal.as_ref(),
+            ..rete_core::ingest::AssembleOptions::bindings()
+        };
         if let Some((input, examples)) = derived_input {
-            let (bytes, stats) = rete_core::ingest::assemble_dataset_with_opts_algo_quad(
-                quads,
-                pyramid,
-                text_index,
-                type_predicate.as_deref(),
-                algo,
-                move |stats, quads| {
+            let (bytes, stats) =
+                rete_core::ingest::assemble_dataset_checked(quads, &opts, move |stats, quads| {
                     let mut card = rete_core::card::derive_card(
                         quads,
                         stats.terms as u64,
@@ -914,8 +1427,8 @@ fn build_dataset(
                     rete_core::ingest::DeferredMetadata::new(move |counts| {
                         card.with_final_counts(counts).to_json_bytes()
                     })
-                },
-            );
+                })
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
             let bytes = finish_build(
                 bytes,
                 &stats,
@@ -926,17 +1439,16 @@ fn build_dataset(
                 pyramid.then_some(pyramid_algo),
                 read,
                 run_block(started, &collector),
+                blobs,
+                seal.as_ref(),
             )?;
             return Ok((bytes, stats));
         }
-        let (bytes, stats) = rete_core::ingest::assemble_dataset_with_opts_algo_quad(
-            quads,
-            pyramid,
-            text_index,
-            type_predicate.as_deref(),
-            algo,
-            move |stats, _quads| card_bytes(curated, stats),
-        );
+        let (bytes, stats) =
+            rete_core::ingest::assemble_dataset_checked(quads, &opts, move |stats, _quads| {
+                card_bytes(curated, stats)
+            })
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let bytes = finish_build(
             bytes,
             &stats,
@@ -947,6 +1459,8 @@ fn build_dataset(
             pyramid.then_some(pyramid_algo),
             read,
             run_block(started, &collector),
+            blobs,
+            seal.as_ref(),
         )?;
         Ok((bytes, stats))
     })?;
@@ -961,6 +1475,84 @@ fn build_dataset(
     Ok((PyBytes::new(py, &bytes).unbind(), stats_json))
 }
 
+/// Run one SPARQL query over several open graphs and merge the results (union
+/// federation; see `rete_core::federate`). Returns the usual JSON envelope plus
+/// a `federation` member: the per-source account. `names` label the graphs in
+/// that account and in errors. A query whose ORDER BY, LIMIT or aggregates cannot
+/// be merged across sources is refused (a `ValueError`).
+#[pyfunction]
+#[pyo3(signature = (graphs, names, query, *, route=true, disjoint=false, union_default_graph=false, quoted_triple_syntax="", max_rows_held=None, max_fetch_bytes=None, timeout=None, max_result_rows=None))]
+#[allow(clippy::too_many_arguments)]
+fn federate(
+    py: Python<'_>,
+    graphs: Vec<PyRef<'_, Graph>>,
+    names: Vec<String>,
+    query: &str,
+    route: bool,
+    disjoint: bool,
+    union_default_graph: bool,
+    quoted_triple_syntax: &str,
+    max_rows_held: Option<u64>,
+    max_fetch_bytes: Option<u64>,
+    timeout: Option<f64>,
+    max_result_rows: Option<u64>,
+) -> PyResult<String> {
+    let surface = quoted_triple_surface(quoted_triple_syntax)?;
+    if graphs.len() != names.len() {
+        return Err(PyValueError::new_err("graphs and names differ in length"));
+    }
+    for g in &graphs {
+        g.fresh_verdict();
+    }
+    // Plain `&Rete`s cross `detach`; the `PyRef` guards themselves do not.
+    let retes: Vec<&Rete> = graphs.iter().map(|g| &*g.rete).collect();
+    let got = py
+        .detach(|| {
+            let sources: Vec<ReteSource> = names
+                .iter()
+                .zip(&retes)
+                .map(|(n, r)| ReteSource::new(n, r))
+                .collect();
+            let opts = FederateOptions {
+                route,
+                disjoint,
+                query: QueryOpts {
+                    union_default_graph,
+                    quoted_triple_syntax: surface,
+                    // The limits bound the federation as a whole.
+                    limits: edges::limits(max_rows_held, max_fetch_bytes, timeout, max_result_rows),
+                    ..QueryOpts::default()
+                },
+            };
+            rete_core::federate(&sources, query, opts, |_| {})
+        })
+        // A query that cannot be federated is the caller's to fix; a source
+        // that failed is an I/O or format problem, as everywhere in this client.
+        .map_err(|e| match e {
+            rete_core::FederateError::Query(_) => PyValueError::new_err(e.to_string()),
+            rete_core::FederateError::Source { .. } => PyRuntimeError::new_err(e.to_string()),
+            rete_core::FederateError::Budget(b) => budget_err(b),
+        })?;
+    for g in &graphs {
+        g.incomplete_guard()?;
+    }
+    let sources: Vec<_> = got
+        .sources
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "name": s.name,
+                "pruned": s.pruned,
+                "contributed": s.contributed,
+                "routingError": s.routing_error,
+            })
+        })
+        .collect();
+    let federation = serde_json::json!({"sources": sources});
+    let extra = format!(r#","schemaVersion":{JSON_SCHEMA_VERSION},"federation":{federation}"#);
+    Ok(results_envelope_json(&got.output, &extra))
+}
+
 // `gil_used = true` keeps the module's declared GIL contract what it was before
 // PyO3 0.28 flipped the default to "free-threading safe". The abi3 wheels do not
 // load on a free-threaded interpreter anyway; declaring support there is its own
@@ -968,16 +1560,25 @@ fn build_dataset(
 #[pymodule(gil_used = true)]
 fn _rete(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Graph>()?;
+    m.add_class::<edges::CsrHandle>()?;
+    m.add_class::<edges::EdgeStream>()?;
+    m.add("BusyError", m.py().get_type::<BusyError>())?;
+    m.add("EditLimitError", m.py().get_type::<EditLimitError>())?;
+    m.add("QueryBudgetError", m.py().get_type::<QueryBudgetError>())?;
+    #[cfg(not(target_os = "emscripten"))]
+    m.add_class::<local::LocalGraph>()?;
     m.add_function(wrap_pyfunction!(open_path, m)?)?;
     #[cfg(not(target_os = "emscripten"))]
     m.add_function(wrap_pyfunction!(open_url, m)?)?;
     m.add_function(wrap_pyfunction!(open_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(open_reader, m)?)?;
+    m.add_function(wrap_pyfunction!(federate, m)?)?;
     m.add_function(wrap_pyfunction!(build, m)?)?;
     m.add_function(wrap_pyfunction!(build_dataset, m)?)?;
     m.add_function(wrap_pyfunction!(read_build_record, m)?)?;
     m.add_function(wrap_pyfunction!(verify_image, m)?)?;
     m.add_function(wrap_pyfunction!(rdf12_triple_term, m)?)?;
+    m.add_function(wrap_pyfunction!(reifier_notice, m)?)?;
     // Single source of truth for the dump batch size, so the pure-Python
     // wrapper's default cannot drift from the binding's.
     m.add("DUMP_BATCH", DUMP_BATCH)?;

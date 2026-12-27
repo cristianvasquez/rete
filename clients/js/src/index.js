@@ -3,13 +3,17 @@
 // the same engine behind the CLI, the Python client, and the playground.
 // Mirrors the Python client's surface: Term parsing, clean IRIs (never
 // `<token>` syntax), and the same open()/build() entry points.
-import initWasm, {
-  Graph as WasmGraph,
-  RemoteGraph as WasmRemoteGraph,
-  build_with_card_syntax as wasmBuildSyntax,
-  build_bytes as wasmBuildBytes,
-  heap_bytes as wasmHeapBytes,
-} from "../vendor/pkg/rete_wasm.js";
+import { localSession, workerSession, WorkerLoadError } from "./local.js";
+import initWasm from "../vendor/pkg/rete_wasm.js";
+// A namespace import, for the two 0.8 scan exports: a named import of an export
+// an older vendored engine lacks would fail the whole module at load.
+import * as wasmEngine from "../vendor/pkg/rete_wasm.js";
+
+// The engine the wrapper calls: the bundled single-threaded one, or — after
+// `init({ threads })` found a cross-origin-isolated worker and the threaded build —
+// the threaded module. One binding, swapped once, before any graph exists.
+let engine = wasmEngine;
+let engineStatus = { engine: "default", threads: 1, reason: "threads were not requested" };
 
 /**
  * Quads pulled per wasm call by the streaming dump (`dump`, `nquads`).
@@ -163,8 +167,22 @@ export function __setWasmSource(bytes) {
   embeddedWasm = bytes;
 }
 
-/** Initialize the WebAssembly engine (open()/build() call this for you). */
-export function init(source = null) {
+/**
+ * Initialize the WebAssembly engine (open()/build() call this for you).
+ *
+ * `init(source)` as before; `init(options)` or `init(source, options)` with
+ * `{ threads, threadsEngine }` asks for the multi-threaded engine. It is used only
+ * where it can work, and otherwise the bundled single-threaded engine runs and
+ * `engineInfo().reason` says why: in a browser Worker (the pool blocks, which the
+ * main thread may not), on a cross-origin-isolated page, with `SharedArrayBuffer`,
+ * and with the threaded module reachable at `threadsEngine` (a URL of
+ * `rete_wasm_threads.js`, default the file next to this one). Node is not supported.
+ */
+export function init(source = null, options = null) {
+  if (source && typeof source === "object" && Object.getPrototypeOf(source) === Object.prototype) {
+    options = source;
+    source = null;
+  }
   ready ??= (async () => {
     const node = typeof process !== "undefined" && !!process.versions?.node;
     // The engine draws blank-node labels (and SPARQL RAND/UUID) from
@@ -175,6 +193,31 @@ export function init(source = null) {
     if (node && typeof globalThis.crypto?.getRandomValues !== "function") {
       const { webcrypto } = await import("node:crypto");
       Object.defineProperty(globalThis, "crypto", { value: webcrypto, configurable: true });
+    }
+    const wanted = options?.threads;
+    if (wanted !== undefined && wanted !== null && wanted !== false) {
+      const reason = threadsUnavailable(node);
+      if (reason) {
+        engineStatus = { engine: "default", threads: 1, reason };
+      } else {
+        try {
+          const url = new URL(options.threadsEngine ?? "./rete_wasm_threads.js", import.meta.url);
+          const mod = await import(/* @vite-ignore */ url.href);
+          await mod.default({ module_or_path: new URL(options.threadsWasm ?? "./rete_wasm_threads_bg.wasm", url).href });
+          const cores = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2;
+          const n = wanted === true || wanted === "auto" ? Math.min(cores, THREADS_AUTO_MAX) : Math.max(1, Math.floor(+wanted) || 1);
+          if (n > 1) {
+            await mod.initThreadPool(n);
+            mod.set_query_threads(n);
+          }
+          engine = mod;
+          engineStatus = { engine: "threads", threads: n, reason: n > 1 ? "running on a pool of " + n + " workers" : "a pool of one" };
+          return;
+        } catch (e) {
+          engine = wasmEngine;
+          engineStatus = { engine: "default", threads: 1, reason: "the threaded engine did not start (" + (e?.message ?? e) + ")" };
+        }
+      }
     }
     const src = source ?? embeddedWasm;
     if (src) {
@@ -190,6 +233,27 @@ export function init(source = null) {
   return ready;
 }
 
+/** The auto thread count never goes above this (docs/parallel-browser.md says why). */
+const THREADS_AUTO_MAX = 2;
+
+// Why the threaded engine cannot run here, or "" when it can.
+function threadsUnavailable(node) {
+  if (node) return "the threaded engine is browser-only (Node is not supported)";
+  const inWorker = typeof WorkerGlobalScope !== "undefined" && globalThis instanceof WorkerGlobalScope;
+  if (!inWorker) return "the threaded engine needs a Web Worker (the main thread may not block); call init from a worker";
+  if (!globalThis.crossOriginIsolated) return "the page is not cross-origin isolated (send COOP same-origin and COEP require-corp or credentialless)";
+  if (typeof SharedArrayBuffer === "undefined") return "SharedArrayBuffer is not available";
+  return "";
+}
+
+/**
+ * Which engine runs: `{ engine: "default" | "threads", threads, reason }`.
+ * Meaningful after `init()`.
+ */
+export function engineInfo() {
+  return { ...engineStatus };
+}
+
 // ---------------------------------------------------------------------------
 
 /** A `.rete` graph opened for querying (bytes, or a URL over HTTP Range). */
@@ -199,6 +263,93 @@ export function init(source = null) {
  * let it be collected).
  */
 const termRow = (row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, Term.parse(v)]));
+
+/** The id a null cell holds under `nulls: "keep"`. */
+export const NO_NODE = 0xffffffff;
+
+const asList = (v) => (v == null ? undefined : Array.isArray(v) ? v : [v]);
+
+/**
+ * A query stopped because it ran past one of its limits (`limits` option). The
+ * message is the engine's own, the one `rete sparql` prints. `budget` is the
+ * option to raise (`"maxRowsHeld"`, `"maxFetchBytes"`, `"timeoutMs"` or
+ * `"maxResultRows"`), `limit` what it was set to and `reached` the amount when
+ * it was noticed (milliseconds for `timeoutMs`), which can overshoot by one batch.
+ * No part of the answer is returned.
+ */
+export class BudgetExceededError extends Error {
+  constructor(message, { budget, limit, reached } = {}) {
+    super(message);
+    this.name = "BudgetExceededError";
+    this.budget = budget;
+    this.limit = limit;
+    this.reached = reached;
+  }
+}
+
+const LIMIT_KEYS = ["maxRowsHeld", "maxFetchBytes", "timeoutMs", "maxResultRows"];
+
+/** The `limits` option as the JSON the engine reads (`undefined` for none). */
+function limitsJson(limits) {
+  if (limits == null) return undefined;
+  if (typeof limits !== "object" || Array.isArray(limits)) throw new TypeError("limits must be an object");
+  const bad = Object.keys(limits).filter((k) => !LIMIT_KEYS.includes(k));
+  if (bad.length) throw new TypeError(`unknown limit ${bad.join(", ")}; the limits are ${LIMIT_KEYS.join(", ")}`);
+  const set = Object.fromEntries(Object.entries(limits).filter(([, v]) => v != null));
+  for (const [k, v] of Object.entries(set)) {
+    if (typeof v !== "number" || !(v >= 0)) throw new TypeError(`limit ${k} must be a non-negative number`);
+  }
+  return Object.keys(set).length ? JSON.stringify(set) : undefined;
+}
+
+/** Run `fn`; the engine's budget error becomes a {@link BudgetExceededError}. */
+function guarded(fn) {
+  try {
+    return fn();
+  } catch (e) {
+    if (e && e.name === "BudgetExceededError" && !(e instanceof BudgetExceededError)) {
+      throw new BudgetExceededError(e.message, e);
+    }
+    throw e;
+  }
+}
+
+/** The JSON options object the engine reads, from the camelCase ones. */
+function edgeOptions({ predicate, graph, unionDefault, withPredicate, ids, direction, simple, vars, nulls, reason, limits }) {
+  const lim = limitsJson(limits);
+  if (ids !== undefined && ids !== "dense" && ids !== "dictionary") {
+    throw new Error(`ids must be "dense" or "dictionary", not ${JSON.stringify(ids)}`);
+  }
+  return JSON.stringify({
+    predicates: asList(predicate),
+    graph: asList(graph),
+    union: !!unionDefault,
+    withPredicate: !!withPredicate,
+    ids,
+    direction,
+    simple: !!simple,
+    vars: asList(vars),
+    nulls,
+    reason: !!reason,
+    limits: lim ? JSON.parse(lim) : undefined,
+  });
+}
+
+function csrObject(h, ids, fetched) {
+  return {
+    indptr: h.indptr(),
+    indices: h.indices(),
+    nodes: ids === "dense" ? h.nodes() : undefined,
+    nodeCount: h.node_count(),
+    rowsInIndexOrder: h.rows_in_index_order(),
+    ids,
+    ...JSON.parse(h.meta()),
+    fetched,
+    transpose() {
+      return csrObject(h.transpose(), ids, { bytes: 0, requests: 0 });
+    },
+  };
+}
 
 export class ResultRows {
   #h;
@@ -255,10 +406,36 @@ export class ResultRows {
   }
 }
 
+function decodeQuery(env) {
+  switch (env.kind) {
+    case "select":
+      return env.rows.map((row) =>
+        Object.fromEntries(Object.entries(row).map(([k, v]) => [k, Term.parse(v)])),
+      );
+    case "ask":
+      return env.boolean;
+    case "construct":
+      return env.triples.map((t) => t.map((tok) => Term.parse(tok)));
+    default:
+      throw new Error(`unexpected result kind: ${env.kind}`);
+  }
+}
+
+// Only this module can access the underlying WASM handle.
+const EDIT_HANDLE = Symbol("editHandle");
+const ADD_TO_FEDERATION = Symbol("addToFederation");
+
 export class Graph {
   #g;
   #remote;
   #warnings = [];
+
+  [EDIT_HANDLE]() { return this.#g; }
+
+  [ADD_TO_FEDERATION](set, name) {
+    if (this.#remote) set.add_remote(this.#g, name);
+    else set.add_graph(this.#g, name);
+  }
 
   constructor(inner, source, remote) {
     this.#g = inner;
@@ -270,18 +447,23 @@ export class Graph {
    * The engine's raw JSON result envelope. Carries a `warnings` array when the
    * query raised type errors (see {@link Graph#lastWarnings}).
    */
-  queryRaw(query, { reason = false, unionDefault = false, partition } = {}) {
+  queryRaw(query, { reason = false, unionDefault = false, partition, limits } = {}) {
     this.#warnings = [];
     if (partition && unionDefault) {
       throw new Error("unionDefault cannot be combined with partition");
     }
-    const s = partition
-      ? this.#g.query_partition(query, "json", reason, partition.var, partition.keys)
-      : unionDefault
-        ? this.#g.query_opts(query, "json", reason, true)
-        : reason
-          ? this.#g.query_reasoned(query, "json")
-          : this.#g.query(query, "json");
+    const lim = limitsJson(limits);
+    const s = guarded(() =>
+      partition
+        ? this.#g.query_partition(query, "json", reason, partition.var, partition.keys, lim)
+        : lim !== undefined
+          ? this.#g.query_opts(query, "json", reason, unionDefault, lim)
+          : unionDefault
+            ? this.#g.query_opts(query, "json", reason, true)
+            : reason
+              ? this.#g.query_reasoned(query, "json")
+              : this.#g.query(query, "json"),
+    );
     const env = JSON.parse(s);
     this.#warnings = env.warnings ?? [];
     return env;
@@ -306,8 +488,9 @@ export class Graph {
    * calls it. Decoding a row reads its terms, so keep `rows` to what is shown.
    * `onRows` runs inside the query: it must not call back into this graph.
    */
-  queryRows(query, { reason = false, unionDefault = false, onRows, rows = 100, every = 250 } = {}) {
+  queryRows(query, { reason = false, unionDefault = false, onRows, rows = 100, every = 250, limits } = {}) {
     this.#warnings = [];
+    const lim = limitsJson(limits);
     if (typeof this.#g.query_rows !== "function")
       throw new Error("this engine build has no result handles (query_rows); update the wasm");
     if (onRows && typeof this.#g.query_rows_stream === "function") {
@@ -315,9 +498,167 @@ export class Graph {
         const env = JSON.parse(json);
         onRows({ vars: env.vars ?? [], rows: (env.rows ?? []).map(termRow), total: env.total ?? 0 });
       };
-      return new ResultRows(this.#g.query_rows_stream(query, reason, unionDefault, cb, Math.max(0, rows | 0), Math.max(0, +every || 0)));
+      return new ResultRows(
+        guarded(() => this.#g.query_rows_stream(query, reason, unionDefault, cb, Math.max(0, rows | 0), Math.max(0, +every || 0), lim)),
+      );
     }
-    return new ResultRows(this.#g.query_rows(query, reason, unionDefault));
+    return new ResultRows(guarded(() => this.#g.query_rows(query, reason, unionDefault, lim)));
+  }
+
+  // --- the graph as integers ---------------------------------------------
+  //
+  // Every array is a fresh Uint32Array, a copy out of wasm memory: it stays
+  // valid when the module's memory grows, and can be posted to a Worker
+  // (transfer `array.buffer` to move it without a copy).
+
+  /** How many nodes the file numbers: its own node ids are `0..nodeCount`. */
+  get nodeCount() {
+    return this.#g.node_count();
+  }
+
+  #edgeCall(fn) {
+    const before = this.#remote ? this.stats() : null;
+    const out = guarded(fn);
+    const after = this.#remote ? this.stats() : null;
+    const fetched = before
+      ? { bytes: after.bytes - before.bytes, requests: after.requests - before.requests }
+      : { bytes: 0, requests: 0 };
+    return [out, fetched];
+  }
+
+  /**
+   * The edges as integer arrays, with no term decoded: every triple of the
+   * graph whose object is a node (IRI, blank node or quoted triple, not a
+   * literal). `predicate`: an IRI or an array of them; `graph`: a named graph
+   * IRI or an array (merged); `unionDefault`: the default graph merged with
+   * every named graph, as in `query()`; `withPredicate`: add `pred`;
+   * `ids`: `"dense"` (default; nodes `0..n`, `nodes[i]` is the file id of dense
+   * id `i`) or `"dictionary"` (the file's own ids, `0..nodeCount`).
+   *
+   * Returns `{src, dst, pred, nodes, length, nodeCount, ids, missingPredicates,
+   * sortedBySource, fetched}`. `limits` (as in `query()`) stops a read that runs
+   * past a budget with a {@link BudgetExceededError}; `edgeChunks` bounds memory
+   * instead, one chunk at a time.
+   */
+  edges({ predicate, graph, unionDefault = false, withPredicate = false, ids = "dense", limits } = {}) {
+    const [h, fetched] = this.#edgeCall(() =>
+      this.#g.edges(edgeOptions({ predicate, graph, unionDefault, withPredicate, ids, limits })),
+    );
+    try {
+      return {
+        src: h.src(),
+        dst: h.dst(),
+        pred: withPredicate ? h.pred() : undefined,
+        nodes: ids === "dense" ? h.nodes() : undefined,
+        length: h.len(),
+        nodeCount: h.node_count(),
+        ids,
+        ...JSON.parse(h.meta()),
+        fetched,
+      };
+    } finally {
+      h.free();
+    }
+  }
+
+  /**
+   * The same edges in chunks, for a graph that should not be held whole: an
+   * iterable of `{src, dst, pred}` (arrays of at least `chunkEdges` edges, the
+   * last shorter). `nodes` (dense) and `nodeCount` are known from the start;
+   * dense numbering reads the index twice. Call `free()` when done early.
+   */
+  edgeChunks(chunkEdges = 1 << 20, { predicate, graph, unionDefault = false, withPredicate = false, ids = "dense", limits } = {}) {
+    const stream = guarded(() => this.#g.edge_chunks(edgeOptions({ predicate, graph, unionDefault, withPredicate, ids, limits })));
+    const self = this;
+    let released = false;
+    const release = () => {
+      if (!released) {
+        released = true;
+        stream.free();
+      }
+    };
+    return {
+      nodes: ids === "dense" ? stream.nodes() : undefined,
+      nodeCount: stream.node_count(),
+      ids,
+      ...JSON.parse(stream.meta()),
+      free: release,
+      *[Symbol.iterator]() {
+        try {
+          for (;;) {
+            const c = self.#edgeCall(() => stream.next_chunk(chunkEdges))[0];
+            if (!c) return;
+            try {
+              yield { src: c.src(), dst: c.dst(), pred: withPredicate ? c.pred() : undefined };
+            } finally {
+              c.free();
+            }
+          }
+        } finally {
+          release();
+        }
+      },
+    };
+  }
+
+  /**
+   * The graph as a CSR: `indptr` (`nodeCount + 1` offsets) and `indices`, built
+   * from the sorted index without a comparison sort when it gives the rows in
+   * order (`rowsInIndexOrder`). `direction`: `"out"` (a row per source) or
+   * `"in"`; `simple` sorts each row and drops repeats; `transpose()` gives the
+   * other direction from memory. Other options as `edges()`.
+   */
+  csr({ predicate, graph, unionDefault = false, ids = "dense", direction = "out", simple = false, limits } = {}) {
+    const [h, fetched] = this.#edgeCall(() =>
+      this.#g.csr(edgeOptions({ predicate, graph, unionDefault, ids, direction, simple, limits })),
+    );
+    return csrObject(h, ids, fetched);
+  }
+
+  /**
+   * The columns of a SELECT as node-id arrays, with no term decoded:
+   * `{vars, columns, nodes, nodeCount, queryRows, nulls}`; `columns[i]` is the
+   * variable `vars[i]`. A cell that is not a stored node (unbound, a literal, a
+   * BIND value, a term used only as a predicate) throws naming the row and the
+   * variable (`nulls: "error"`, default), is `NO_NODE` (`"keep"`), or drops the
+   * row (`"drop"`).
+   */
+  queryEdges(query, { vars, nulls = "error", ids = "dense", reason = false, unionDefault = false, limits } = {}) {
+    const [h, fetched] = this.#edgeCall(() =>
+      this.#g.query_edges(query, edgeOptions({ vars, nulls, ids, reason, unionDefault, limits })),
+    );
+    try {
+      const names = JSON.parse(h.vars());
+      return {
+        vars: names,
+        columns: names.map((_, i) => h.column(i)),
+        nodes: ids === "dense" ? h.nodes() : undefined,
+        nodeCount: h.node_count(),
+        queryRows: h.query_rows(),
+        nulls: h.nulls(),
+        ids,
+        fetched,
+      };
+    } finally {
+      h.free();
+    }
+  }
+
+  /**
+   * The terms (N-Triples tokens) of these node ids, in order, `null` for an id
+   * the file does not have. Only the dictionary chunks they fall in are read.
+   * With `nodes` (the `nodes` array of a dense result) the ids are dense ids.
+   */
+  nodeTerms(ids, { nodes, limits } = {}) {
+    let file = ids instanceof Uint32Array ? ids : Uint32Array.from(ids);
+    if (nodes) file = file.map((i) => nodes[i]);
+    const lim = limitsJson(limits);
+    return JSON.parse(guarded(() => this.#g.node_terms(file, lim)));
+  }
+
+  /** The predicate tokens of these predicate ids (1-based, the `pred` column). */
+  predicateTerms(ids) {
+    return JSON.parse(this.#g.predicate_terms(ids instanceof Uint32Array ? ids : Uint32Array.from(ids)));
   }
 
   /**
@@ -357,18 +698,34 @@ export class Graph {
    */
   query(query, opts = {}) {
     const env = this.queryRaw(query, opts);
-    switch (env.kind) {
-      case "select":
-        return env.rows.map((row) =>
-          Object.fromEntries(Object.entries(row).map(([k, v]) => [k, Term.parse(v)])),
-        );
-      case "ask":
-        return env.boolean;
-      case "construct":
-        return env.triples.map((t) => t.map((tok) => Term.parse(tok)));
-      default:
-        throw new Error(`unexpected result kind: ${env.kind}`);
-    }
+    return decodeQuery(env);
+  }
+
+  /**
+   * The SPARQL a GQL (ISO/IEC 39075) read query translates to. Bare names
+   * resolve against this file: a label (`:Person`) to one of its classes, an
+   * edge label or a property (`:knows`, `.name`) to one of its predicates, by
+   * local name; an IRI in backticks is used as written. Throws on a name the
+   * file does not have, or GQL that is not supported.
+   */
+  gqlToSparql(query) {
+    if (typeof this.#g.gql_to_sparql !== "function")
+      throw new Error("this engine build has no GQL (gql_to_sparql); update the wasm");
+    return this.#g.gql_to_sparql(query);
+  }
+
+  /**
+   * Run a GQL read query (`MATCH … RETURN …`): {@link Graph#gqlToSparql}, then
+   * {@link Graph#query}, so the rows are the same `{column: Term}` objects. A
+   * missing property is absent from its row.
+   */
+  gql(query, opts = {}) {
+    return this.query(this.gqlToSparql(query), opts);
+  }
+
+  /** {@link Graph#gql} to a result handle, like {@link Graph#queryRows}. */
+  gqlRows(query, opts = {}) {
+    return this.queryRows(this.gqlToSparql(query), opts);
   }
 
   /** Label prefix search: `[{label, subject}]` with clean IRIs. */
@@ -645,6 +1002,59 @@ function sinkWriter(sink) {
 const isBytes = (s) =>
   s instanceof Uint8Array || s instanceof ArrayBuffer || ArrayBuffer.isView(s);
 
+export {
+  openSealed,
+  openSealedSegments,
+  parseSealedRef,
+  sealedHeader,
+  sealedItemKey,
+  sealedSegmentRange,
+} from "./sealed.js";
+
+/** A seal key as the engine takes it: 64 hex characters. Accepts 32 bytes too. */
+function keyHex(k) {
+  if (typeof k === "string") return k.trim();
+  const b = k instanceof Uint8Array ? k : new Uint8Array(k);
+  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+/** The seal argument of the engine's builders: a key, or the JSON of a plan. */
+function sealSpec({ sealKey, sealKeys, sealPredicates, sealBase64 }) {
+  const none = (x) => x === undefined || x === null;
+  if (none(sealKeys) && none(sealPredicates) && sealBase64 === undefined) {
+    return none(sealKey) ? undefined : keyHex(sealKey);
+  }
+  if (!none(sealKey) && !none(sealKeys)) {
+    throw new TypeError("give sealKey or sealKeys, not both");
+  }
+  const keys = {};
+  if (!none(sealKeys)) {
+    for (const [slot, k] of Object.entries(sealKeys)) keys[slot] = keyHex(k);
+  } else if (!none(sealKey)) {
+    keys["0"] = keyHex(sealKey);
+  } else {
+    throw new TypeError("sealPredicates and sealBase64 need sealKeys (slot to key)");
+  }
+  const plan = { keys, predicates: sealPredicates ?? {} };
+  if (sealBase64 !== undefined) plan.base64 = sealBase64;
+  else if (!none(sealKey) && none(sealKeys)) plan.base64 = 0;
+  return JSON.stringify(plan);
+}
+
+const keyList = (keys) => (keys === undefined || keys === null ? undefined : keys.map(keyHex));
+
+/** Age identities as the engine takes them: an array of strings, or nothing. */
+function identityList(identity) {
+  if (identity === undefined || identity === null) return undefined;
+  const list = Array.isArray(identity) ? identity : [identity];
+  for (const i of list) {
+    if (typeof i !== "string") {
+      throw new TypeError("identity is an AGE-SECRET-KEY-1... string (or an array of them)");
+    }
+  }
+  return list;
+}
+
 /**
  * Open a `.rete` graph: a `Uint8Array`/`ArrayBuffer` file image, an
  * `http(s)://` URL queried lazily over HTTP Range requests, or — in Node — a
@@ -652,8 +1062,27 @@ const isBytes = (s) =>
  * query touches, so a multi-gigabyte local file needs no memory). Lazy opens
  * use synchronous XHR: they work in Node (built-in polyfill) and in browser
  * **web workers** — not on a browser main thread (open bytes there instead).
+ *
+ * `keys` are the seal keys of a sealed file: an array of 64-character hex strings
+ * (or 32-byte arrays). They belong to the returned graph alone, so two graphs
+ * with different keys work side by side. With the key a sealed value reads back
+ * as the original `xsd:base64Binary` literal; without it, as a `rete:sealed`
+ * term. A key that fits no slot of the file throws at open, naming its id; a
+ * sealed item that does not open makes the query that reads it throw, naming
+ * the item.
+ *
+ * `identity` and `passphrase` open an **age-encrypted** file (`.rete.age`, an
+ * age v1 file around a `.rete`). `identity` is an `AGE-SECRET-KEY-1...` string
+ * (the text of an identity file works too) or an array of them; `passphrase`
+ * is for a file encrypted to a passphrase. They belong to the returned graph
+ * alone, and a sealed file inside an age file needs both `identity` and `keys`.
+ * A remote age file is read by range like any other: only the 64 KiB chunks a
+ * query touches are fetched, and decrypted here. Without an identity the open
+ * throws, naming the reason (no identity, a wrong one, a failed MAC, a damaged
+ * or truncated chunk, an armored file, an scrypt work factor above this
+ * engine's limit of 2^20).
  */
-export async function open(source, { headers } = {}) {
+export async function open(source, { headers, keys, identity, passphrase } = {}) {
   await init();
   if (headers) {
     throw new Error("custom headers are not supported by the JS client yet");
@@ -675,16 +1104,89 @@ export async function open(source, { headers } = {}) {
         );
       }
     }
-    return new Graph(new WasmRemoteGraph(source), source, true);
+    return new Graph(
+      new engine.RemoteGraph(source, keyList(keys), identityList(identity), passphrase),
+      source,
+      true,
+    );
   }
   if (isBytes(source)) {
     const bytes =
       source instanceof Uint8Array
         ? source
         : new Uint8Array(source instanceof ArrayBuffer ? source : source.buffer);
-    return new Graph(new WasmGraph(bytes), "<bytes>", false);
+    return new Graph(
+      new engine.Graph(bytes, keyList(keys), identityList(identity), passphrase),
+      "<bytes>",
+      false,
+    );
   }
   throw new TypeError("open() takes a Uint8Array/ArrayBuffer or an http(s):// URL");
+}
+
+/**
+ * Run one SPARQL query over several graphs and merge the answers.
+ *
+ * `sources` are open {@link Graph}s or anything {@link open} takes (bytes, an
+ * `http(s)://` URL, in Node a `file://` URL); the ones given as such are opened
+ * here, lazily like `open()`. Every source stays resident for the call. It
+ * returns `{result, sources, warnings}`: `result` has the shape `query()`
+ * returns (rows, a boolean, or triples), `sources` is one
+ * `{name, pruned, contributed, routingError}` per source in order, and
+ * `warnings` are the FILTER type errors any source raised.
+ *
+ * It is a union: no joins across sources. A SELECT is a bag, so a row two
+ * sources hold is two rows (counted once under `DISTINCT`); ASK is true when any
+ * source says so; CONSTRUCT triples are a set. `route` (default on) skips a
+ * source whose predicates, read from its summary, cannot match the query.
+ * Over two or more sources ORDER BY, OFFSET and LIMIT apply to the merged rows
+ * and COUNT, SUM, MIN and MAX merge; COUNT and SUM only with `disjoint: true`
+ * (no triple is stored in two sources). What cannot merge (AVG, GROUP_CONCAT,
+ * HAVING, ORDER BY on an expression) throws, naming why. A failing source
+ * throws; nothing partial is returned.
+ *
+ * `limits` bounds the federation as a whole: the time is one deadline, bytes
+ * fetched one budget spent source by source. A spent budget throws a
+ * {@link BudgetExceededError}.
+ *
+ * A lazy source needs a web worker in the browser, like `open()`.
+ */
+export async function federate(
+  sources,
+  query,
+  { route = true, disjoint = false, unionDefault = false, quotedTripleSyntax = "", limits } = {},
+) {
+  if (!Array.isArray(sources)) throw new TypeError("federate() takes an array of sources");
+  if (sources.length === 0) throw new TypeError("federate() needs at least one source");
+  await init();
+  if (typeof engine.FederationSet !== "function") {
+    throw new Error("this engine build has no federation (FederationSet); update the wasm");
+  }
+  const lim = limitsJson(limits);
+  const graphs = [];
+  for (const s of sources) graphs.push(s instanceof Graph ? s : await open(s));
+  const set = new engine.FederationSet();
+  try {
+    graphs.forEach((g, i) => g[ADD_TO_FEDERATION](set, g.source === "<bytes>" ? `<bytes ${i}>` : g.source));
+    const env = JSON.parse(guarded(() => set.run(query, route, disjoint, unionDefault, quotedTripleSyntax, lim)));
+    let result;
+    switch (env.kind) {
+      case "select":
+        result = env.rows.map(termRow);
+        break;
+      case "ask":
+        result = env.boolean;
+        break;
+      case "construct":
+        result = env.triples.map((t) => t.map((tok) => Term.parse(tok)));
+        break;
+      default:
+        throw new Error(`unexpected result kind: ${env.kind}`);
+    }
+    return { result, sources: env.federation.sources, warnings: env.warnings ?? [] };
+  } finally {
+    set.free();
+  }
 }
 
 /**
@@ -697,22 +1199,58 @@ export async function open(source, { headers } = {}) {
  * text formats too, as UTF-8.
  *
  * `quotedTripleSyntax` decides what Turtle/TriG `<< s p o >>` means, with the
- * values and default of `rete build --quoted-triple-syntax`: `"rdf-star"`
- * (default) reads a quoted triple, as every earlier release did; `"rdf12"`
- * reads RDF 1.2 (`<<( s p o )>>` triple terms, `<< … >>` reifiers, `{| … |}`
- * annotations). N-Triples and N-Quads ignore it.
+ * values and default of `rete build --quoted-triple-syntax`: `"rdf12"`
+ * (default) reads RDF 1.2 (`<<( s p o )>>` triple terms, `<< … >>` reifiers,
+ * `{| … |}` annotations); `"rdf-star"` reads a quoted triple, as releases
+ * before 0.8 did by default. When it is not given and the text uses
+ * `<< s p o >>` with no `VERSION` directive, a warning goes to `console.warn`,
+ * because the same bytes are a different graph under RDF-star.
+ * N-Triples and N-Quads ignore it.
+ *
+ * `blobs` is `rete build --blobs[=MIN]`: `true` stores every
+ * `xsd:base64Binary` object of at least 16 KiB (decoded) once, raw, in the
+ * file's blob section; a number sets that threshold in bytes (a whole number,
+ * at least 1). Left out or `false`: no blob section. Queries return the same
+ * base64 literal either way.
+ *
+ * `sealKey` is `rete build --seal-key`: 64 hex characters (or 32 bytes). Every
+ * canonical `xsd:base64Binary` object, whatever its size, is then encrypted into
+ * the blob section and the graph keeps a `rete:sealed` reference; open the file
+ * with `{ keys: [sealKey] }` to read the values. Implies the blob section. A value
+ * that cannot be sealed (not canonical base64, or inside a quoted triple) throws.
+ *
+ * To seal the literal values of chosen predicates, each under its own key, give
+ * `sealKeys` (slot number to key), `sealPredicates` (predicate IRI to slot) and
+ * `sealBase64` (the slot of the base64 values no predicate covers, or `null` to
+ * leave them in clear):
+ * `{ sealKeys: { 0: k0, 1: k1 }, sealPredicates: { "http://schema.org/email": 1 }, sealBase64: 0 }`.
+ * Open the file with `{ keys: [k0, k1] }`; a slot whose key is missing reads as
+ * `rete:sealed` terms. A predicate with an IRI or blank node as an object throws.
  */
-export async function build(text, format = "nt", { quotedTripleSyntax = "rdf-star" } = {}) {
+export async function build(
+  text,
+  format = "nt",
+  { quotedTripleSyntax, blobs, sealKey, sealKeys, sealPredicates, sealBase64 } = {},
+) {
+  const seal = sealSpec({ sealKey, sealKeys, sealPredicates, sealBase64 });
   await init();
+  if (quotedTripleSyntax === undefined) {
+    // The two scan exports arrived with 0.8; an older engine simply stays quiet.
+    if (typeof text === "string" && (format === "ttl" || format === "trig")
+        && typeof engine.reifier_notice === "function" && engine.reifier_notice(text)) {
+      console.warn(`rete: ${engine.reifier_notice_text()}: pass { quotedTripleSyntax: "rdf-star" }.`);
+    }
+    quotedTripleSyntax = "rdf12";
+  }
   if (typeof text !== "string") {
     if (!isBytes(text)) {
       throw new TypeError("build() takes a string, or bytes (a Uint8Array/ArrayBuffer) for Jelly");
     }
     const bytes = text instanceof Uint8Array ? text : new Uint8Array(text instanceof ArrayBuffer ? text : text.buffer);
-    return wasmBuildBytes(bytes, format, "", quotedTripleSyntax);
+    return engine.build_bytes(bytes, format, "", quotedTripleSyntax, blobs, seal);
   }
   // An empty card is byte-identical to the plain build.
-  return wasmBuildSyntax(text, format, "", quotedTripleSyntax);
+  return engine.build_with_card_syntax(text, format, "", quotedTripleSyntax, blobs, seal);
 }
 
 /**
@@ -722,7 +1260,7 @@ export async function build(text, format = "nt", { quotedTripleSyntax = "rdf-sta
  * flat however many quads go by. Requires `init()` (any `open()` does it).
  */
 export function heapBytes() {
-  return wasmHeapBytes();
+  return engine.heap_bytes();
 }
 
 // RDF/JS Source for Comunica / LDflex / GraphQL-LD pipelines.
@@ -734,3 +1272,84 @@ export { ReteSource } from "./comunica.js";
  * instance the wrapper uses; strings in, JSON strings out.
  */
 export * as wasm from "../vendor/pkg/rete_wasm.js";
+
+/** A browser graph with persistent, origin-local changes. */
+export class LocalGraph {
+  #session;
+  #tail = Promise.resolve();
+  #closed = false;
+
+  constructor(session) {
+    this.#session = session;
+  }
+
+  contentHash() { return this.#session.hash; }
+
+  #call(op, ...args) {
+    if (this.#closed) return Promise.reject(new Error("LocalGraph is closed"));
+    const result = this.#tail.then(() => this.#session.execute(op, ...args));
+    this.#tail = result.catch(() => {});
+    return result;
+  }
+
+  async queryRaw(text, opts) {
+    try {
+      return await this.#call("queryRaw", text, opts);
+    } catch (error) {
+      if (error.name === "BudgetExceededError") throw new BudgetExceededError(error.message, error);
+      throw error;
+    }
+  }
+
+  async query(text, opts) { return decodeQuery(await this.queryRaw(text, opts)); }
+  update(text) { return this.#call("update", text); }
+  changes() { return this.#call("changes"); }
+  resetChanges() { return this.#call("resetChanges"); }
+  exportSidecar() { return this.#call("exportSidecar"); }
+
+  /** Replace all local edits with a trusted, standalone layout-2 sidecar. */
+  importSidecar(bytes) {
+    if (!(bytes instanceof Uint8Array)) return Promise.reject(new TypeError("Expected SQLite bytes"));
+    return this.#call("importSidecar", bytes);
+  }
+
+  close() {
+    if (this.#closed) return this.#tail;
+    const done = this.#call("close");
+    this.#closed = true;
+    return done;
+  }
+}
+
+const scriptURL = globalThis.document?.currentScript?.src;
+
+/** Open a persistent local view. Remote files are still read by range. */
+export async function openLocal(source, { storage = "sqlite-opfs", workerUrl } = {}) {
+  if (storage !== "sqlite-opfs" && storage !== "indexeddb") {
+    throw new TypeError('storage must be "sqlite-opfs" or "indexeddb"');
+  }
+  if (!globalThis.navigator?.locks || !globalThis.isSecureContext) {
+    throw new Error("openLocal requires a secure browser context with Web Locks");
+  }
+  if (typeof document !== "undefined") {
+    const url = workerUrl ?? new URL("./local-worker.js", scriptURL || import.meta.url);
+    try {
+      return new LocalGraph(await workerSession(url, source, { storage }));
+    } catch (error) {
+      // Only byte-backed IndexedDB can run on the page. OPFS and remote
+      // range reads require a worker. Never retry an editor/storage error.
+      if (!(error instanceof WorkerLoadError) || workerUrl != null || storage !== "indexeddb" || !isBytes(source)) {
+        throw error;
+      }
+    }
+  }
+  const graph = await open(source);
+  const handle = graph[EDIT_HANDLE]();
+  try {
+    const size = graph.stats()?.fileLength ?? source.byteLength;
+    return new LocalGraph(await localSession(graph, handle, size, storage));
+  } catch (error) {
+    handle.free();
+    throw error;
+  }
+}

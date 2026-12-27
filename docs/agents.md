@@ -13,6 +13,7 @@ documentation.
 | **Claude Code plugin** | this repo, installable as a plugin + marketplace | Claude Code users: MCP + skills in two commands |
 | **Skills** | four repo-aware playbooks under `skills/` | Claude Code; also readable as human docs |
 | **semantic-site plugin** | `plugins/semantic-site`, in the same marketplace | Building static sites whose every page carries JSON-LD, a static API and WebMCP tools |
+| **document2claims plugin** | `plugins/document2claims`, in the same marketplace | Claim graphs of scientific papers: one with Claude, thousands with an API model or the Codex CLI |
 
 ## The MCP server
 
@@ -32,7 +33,7 @@ The tools, grouped by what an agent does with them:
 | Group | Tools |
 |---|---|
 | Discover | `list_datasets` · `dataset_card` · `dataset_schema` · `example_queries` |
-| Query | `sparql_query` (SELECT/ASK/CONSTRUCT/DESCRIBE, `reason=true` for OWL 2 QL, any catalog key **or any `.rete` URL**; a big answer comes back as its first rows and a handle) · `result_rows` (page through it) · `find_entities` · `describe_entity` |
+| Query | `gql_query` (a [GQL](gql.md) `MATCH … RETURN …`, translated to SPARQL and answered like `sparql_query`, with the SPARQL it became) · `sparql_query` (SELECT/ASK/CONSTRUCT/DESCRIBE, `reason=true` for OWL 2 QL, any catalog key **or any `.rete` URL**; a big answer comes back as its first rows and a handle) · `result_rows` (page through it) · `find_entities` · `describe_entity` |
 | Validate | `validate_query` (deterministic SPARQL lint: parse, prefixes, features, vocabulary probes vs a dataset, ontology/subclass checks) · `validate_shacl` (lazy over shape targets) · `shacl_shapes` (curated shapes) |
 | Look | `media_preview` (one small JPEG of an IIIF manifest page, an IIIF image or a plain image URL a graph points to; public hosts only) |
 | Show | `graph_view` (query results, a neighbourhood or the schema as an interactive graph, table, cards or map in the conversation, for clients that render MCP Apps) · `graph_view_update` · `graph_view_state` |
@@ -180,6 +181,11 @@ columns (`# column ?v: Label — note`), as in
 The view fetches its data with tools only it can call, so the triples never
 pass through the model. Details in `clients/mcpb/README.md`.
 
+**Keys.** Three optional settings, a seal key file, an age identity file and a
+passphrase, open [sealed values](sealed.md) and [encrypted files](encrypted-files.md)
+for every graph the extension opens. They go to the server as environment
+variables, and appear in no tool answer or log.
+
 **Files shared in the chat.** Claude Desktop does not pass chat attachments
 to an extension: the path Claude sees for an upload is in its own sandbox.
 Given that path, the extension uses a file of that name in a granted folder;
@@ -287,6 +293,30 @@ search, read and filter what the user sees. Its three skills: `semantic-site`
 (add WebMCP tools to any page) and `site-check` (verify a site before
 publishing, including a run of every read-only tool). Details in
 [`plugins/semantic-site`](https://github.com/caviri/rete/tree/main/plugins/semantic-site).
+
+### document2claims
+
+A third plugin, also independent of rete:
+
+```
+/plugin install document2claims@rete
+```
+
+It turns a scientific paper into a graph of its claims. Every paragraph, numbered
+equation, list, table, figure caption and theorem gets claims with typed entities.
+Every reported number becomes a result row (method, dataset, metric, value, unit,
+baseline), and hedges and attributions keep their modality. A strict validator
+rejects a number the paragraph does not print. The output is N-Triples, or a `.rete`
+file. Papers come in from arXiv HTML or from Markdown, which Claude can write from a
+PDF. Its two skills:
+
+- `document2claims`: Claude extracts one paper, validates it and exports it.
+- `claims-at-scale`: many papers with any OpenAI-compatible model or the Codex CLI,
+  in a read-only sandbox and never with `--yolo`. It covers throughput benchmarks and
+  scoring against hand-checked gold papers, with the findings of a 14,201-paper run.
+
+Details in
+[`plugins/document2claims`](https://github.com/caviri/rete/tree/main/plugins/document2claims).
 
 ## The skills
 

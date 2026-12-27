@@ -11,14 +11,101 @@ use rete_core::{SummaryView, CODEC_ZSTD};
 /// where each section is — plus the embedded Dataset Card catalog when the file
 /// carries one. `raw` adds the header's fields as Rust `Debug` output, for a bug
 /// report.
-pub(crate) fn info(file: &str, raw: bool) -> anyhow::Result<()> {
+/// The seal section of a sealed `0x08` file: key slots, sealed predicates and the
+/// base64 slot. Key ids only. `None` for a file that is not sealed.
+fn seal_summary(file: &str, reader: &LocalRangeReader) -> Option<rete_core::seal::SectionInfo> {
+    let (_, root) = rete_core::v06::open::read_front(reader).ok()?;
+    root.section(rete_core::v06::kind::SEAL)?;
+    super::range_source::open_local_ranged(file, None)
+        .ok()?
+        .seal_info()
+}
+
+/// `rete info --json`.
+fn info_json(
+    file: &str,
+    reader: &LocalRangeReader,
+    header: &rete_core::Header,
+) -> anyhow::Result<()> {
+    let mut o = serde_json::json!({
+        "format": format!("0x{:02x}", header.version),
+        "content_hash": crate::commands::card::hex16(&header.content_hash),
+        "features": Vec::<String>::new(),
+        "seal": serde_json::Value::Null,
+    });
+    if rete_core::v06::reads(header.version) {
+        let (h, root) = rete_core::v06::open::read_front(reader)?;
+        o["file_len"] = h.file_len.into();
+        o["features"] = root.features().unwrap_or_default().into();
+        if let Some(i) = seal_summary(file, reader) {
+            let slots: Vec<_> = i
+                .slots
+                .iter()
+                .map(|s| {
+                    let preds: Vec<&str> = i
+                        .predicates
+                        .iter()
+                        .filter(|(_, p)| *p == s.slot)
+                        .map(|(iri, _)| iri.as_str())
+                        .collect();
+                    serde_json::json!({
+                        "slot": s.slot,
+                        "kid": s.kid,
+                        "predicates": preds,
+                        "base64": i.base64 == Some(s.slot),
+                    })
+                })
+                .collect();
+            o["seal"] = serde_json::json!({ "slots": slots, "base64": i.base64 });
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(&o)?);
+    Ok(())
+}
+
+/// The sealed file's slots as `rete info` prints them.
+fn print_seal(i: &rete_core::seal::SectionInfo) {
+    println!(
+        "sealed values : {} key slot(s); keys are never stored, only their ids",
+        i.slots.len()
+    );
+    for s in &i.slots {
+        let mut what: Vec<String> = i
+            .predicates
+            .iter()
+            .filter(|(_, p)| *p == s.slot)
+            .map(|(iri, _)| format!("the literals of {iri}"))
+            .collect();
+        if i.base64 == Some(s.slot) {
+            what.push("the other base64 values".to_string());
+        }
+        println!(
+            "  slot {:<3}    : key id {}, seals {}",
+            s.slot,
+            s.kid,
+            if what.is_empty() {
+                "nothing listed".to_string()
+            } else {
+                what.join("; ")
+            }
+        );
+    }
+}
+
+pub(crate) fn info(file: &str, raw: bool, json: bool) -> anyhow::Result<()> {
     // Header + card are small addressable ranges — read exactly those instead
     // of slurping the file (on a 50 GB graph this is two range reads, not 50 GB).
     let reader = LocalRangeReader::open(file)?;
     let head = rete_core::RangeReader::read_at(&reader, 0, rete_core::HEADER_LEN as u64)?;
     let header = rete_core::Header::from_bytes(&head)?;
+    if json {
+        return info_json(file, &reader, &header);
+    }
     if rete_core::v06::reads(header.version) {
         print_v06_layout(&reader, raw)?;
+        if let Some(i) = seal_summary(file, &reader) {
+            print_seal(&i);
+        }
     } else {
         print_v05_layout(&header, raw);
     }
@@ -185,7 +272,7 @@ pub(crate) fn stats(file: &str) -> anyhow::Result<()> {
     if !pstats.is_empty() {
         let dict = rete.dictionary();
         let mut sorted: Vec<_> = pstats.iter().collect();
-        sorted.sort_by(|a, b| b.count.cmp(&a.count));
+        sorted.sort_by_key(|b| std::cmp::Reverse(b.count));
         println!(
             "  planner stats (query_stats, {} predicates):",
             pstats.len()
@@ -269,7 +356,9 @@ pub(crate) fn stats(file: &str) -> anyhow::Result<()> {
             "  text index: {} bytes (full-text — `rete search {} --contains <word>`){}",
             h.text_index_len,
             file,
-            if h.text_index_partial {
+            if h.text_index_v2 {
+                "; postings with BM25 statistics (section kind 12)"
+            } else if h.text_index_partial {
                 "; some predicates only (section kind 11)"
             } else {
                 ""
@@ -481,11 +570,62 @@ pub(crate) fn verify_cmd(file: &str, section: Option<&str>) -> anyhow::Result<()
                 bad.push(format!("cluster ({p})"));
             }
         }
+        // Sealed items: the digests above cover their ciphertext. With a key, open
+        // every item of its slot: the tags say the bytes are the sealer's.
+        let mut sealed_open = 0u64;
+        let keyed = rete_core::seal::installed_keys().is_some_and(|i| !i.keys.is_empty());
+        if bad.is_empty()
+            && keyed
+            && only.is_none_or(|k| {
+                k == rete_core::v06::kind::BLOB_DATA
+                    || k == rete_core::v06::kind::SEAL
+                    || k == rete_core::v06::kind::SEAL_INDEX
+            })
+        {
+            let rete = super::range_source::open_local_ranged(file, None)?;
+            let check = rete.verify_sealed();
+            if !check.failed.is_empty() {
+                anyhow::bail!(
+                    "FAILED — {} sealed item(s) did not open: {}{}",
+                    check.failed.len(),
+                    check.failed[..check.failed.len().min(3)].join("; "),
+                    if check.failed.len() > 3 { "; ..." } else { "" }
+                );
+            }
+            sealed_open = check.opened;
+        }
+        // The `0x09` shape-columnar subject order: cross-checked against SPO
+        // when stored, or against POS when SPO is omitted (`--permutations 2`).
+        let mut shape_subjects: Option<(usize, &'static str)> = None;
+        if bad.is_empty()
+            && only.is_none_or(|k| {
+                k == rete_core::v06::kind::SHAPE_DATA || k == rete_core::v06::kind::SHAPE_LEAVES
+            })
+        {
+            let h06 = rete_core::v06::Header06::from_bytes(&head)?;
+            if h06.has(rete_core::v06::P_SHAPES) {
+                let (n, problems) = rete_core::v06::check_shapes(&reader)?;
+                let ref_order = if h06.perms().contains(rete_core::IndexPermutation::Spo) {
+                    "SPO"
+                } else {
+                    "POS"
+                };
+                shape_subjects = Some((n, ref_order));
+                for p in problems {
+                    bad.push(format!("shape ({p})"));
+                }
+            }
+        }
         if bad.is_empty() {
             let checked = if orders > 0 {
                 format!(", and the {orders} quad orders agree")
             } else {
                 String::new()
+            };
+            let checked = if sealed_open > 0 {
+                format!("{checked}, and the {sealed_open} sealed item(s) open with the key")
+            } else {
+                checked
             };
             let checked = if dict_terms > 0 {
                 format!(
@@ -503,6 +643,12 @@ pub(crate) fn verify_cmd(file: &str, section: Option<&str>) -> anyhow::Result<()
                 format!("{checked}, and the {clusters} clustered orders hold their classes")
             } else {
                 checked
+            };
+            let checked = match shape_subjects {
+                Some((n, ref_order)) => {
+                    format!("{checked}, and the shape order ({n} subjects) agrees with {ref_order}")
+                }
+                None => checked,
             };
             // The dictionary check rebuilt every dropped chunk and compared it.
             let checked = match derived_chunks(&reader) {
@@ -718,7 +864,8 @@ pub(crate) fn predicates(file: &str) -> anyhow::Result<()> {
 fn print_v06_layout(reader: &LocalRangeReader, raw: bool) -> anyhow::Result<()> {
     use rete_core::v06::{kind, open};
     use rete_core::v06::{
-        F_CLUSTERED, F_DERIVED, F_NAMED, F_QUAD_GRAPH_MAJOR, F_QUOTED, F_TEXT_NAMED,
+        F_BLOBS, F_CLUSTERED, F_DERIVED, F_FEATURES, F_NAMED, F_QUAD_GRAPH_MAJOR, F_QUOTED,
+        F_TEXT_NAMED,
     };
     let (h, root) = open::read_front(reader)?;
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
@@ -726,6 +873,8 @@ fn print_v06_layout(reader: &LocalRangeReader, raw: bool) -> anyhow::Result<()> 
     if raw {
         println!("{h:#?}");
     }
+    let features = root.features().unwrap_or_default();
+    let features_text = format!("required features: {}", features.join(", "));
     let flags: Vec<&str> = [
         (F_NAMED, "named graphs"),
         (F_QUOTED, "quoted triples"),
@@ -733,6 +882,8 @@ fn print_v06_layout(reader: &LocalRangeReader, raw: bool) -> anyhow::Result<()> 
         (F_QUAD_GRAPH_MAJOR, "quad tiles graph-major"),
         (F_CLUSTERED, "subjects clustered by class"),
         (F_DERIVED, "IRIs derived from the index"),
+        (F_BLOBS, "files in a blob section"),
+        (F_FEATURES, features_text.as_str()),
     ]
     .into_iter()
     .filter(|&(b, _)| h.flags & b != 0)
@@ -768,6 +919,13 @@ fn print_v06_layout(reader: &LocalRangeReader, raw: bool) -> anyhow::Result<()> 
             (tag::QUAD, "quad"),
             (tag::LABELS, "labels"),
             (tag::TEXT, "text"),
+            (tag::TEXT2, "text2"),
+            (tag::VALUES, "values"),
+            (tag::SPATIAL, "spatial"),
+            (tag::VECTORS, "vectors"),
+            (tag::CSR, "csr"),
+            (tag::TRIPLE_TERMS, "triple-terms"),
+            (tag::SHAPES, "shapes"),
         ]
         .into_iter()
         .filter_map(|(t, n)| root.unit(t).map(|u| format!("{n} {}", u.len())))
@@ -810,8 +968,24 @@ fn print_v06_layout(reader: &LocalRangeReader, raw: bool) -> anyhow::Result<()> 
     print_clusters(&root);
     print_derived(&root, h.version);
     print_derive_report(reader, &h);
+    print_shapes(reader, &h, &root);
     print_quad_orders(&h, &root);
     Ok(())
+}
+
+/// Summary of the `0x09` shape-columnar subject order when present.
+fn print_shapes(
+    reader: &LocalRangeReader,
+    h: &rete_core::v06::Header06,
+    root: &rete_core::v06::Root06,
+) {
+    if let Ok(Some(so)) = rete_core::v06::shape::ShapeOrder::open(reader, h, root) {
+        let r = so.root();
+        println!(
+            "  shape order  : {} shape(s), {} subject(s) ({} escaped), {} triple(s), layout {}",
+            r.n_shapes, r.subjects, r.esc_subjects, r.triples, r.layout
+        );
+    }
 }
 
 /// The derived IRI families of a file (SPEC.md section 5.3), from the root alone:
@@ -1022,6 +1196,7 @@ fn codec_name(id: u8) -> String {
     match id {
         0 => "none".to_string(),
         CODEC_ZSTD => "zstd".to_string(),
+        rete_core::CODEC_FSST_ZSTD => "fsst".to_string(),
         n => format!("codec {n}"),
     }
 }
@@ -1052,7 +1227,7 @@ fn print_term_order(root: &rete_core::v06::Root06, version: u8) {
                 s.groups
                     .0
                     .iter()
-                    .map(u32::to_string)
+                    .map(u64::to_string)
                     .collect::<Vec<_>>()
                     .join(" ")
             );

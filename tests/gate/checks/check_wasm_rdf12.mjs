@@ -10,15 +10,18 @@
 //  1. RDF 1.2 Turtle and TriG build under `build_with_card_syntax(…, "rdf12")`
 //     into the graph RDF 1.2 says they mean: triple terms, reifiers,
 //     annotations, directional literals, named graphs.
-//  2. The RDF-star default is untouched: it refuses `<<(` by name, and the new
-//     export under "rdf-star" is byte-identical to `build_with_card`.
+//  2. RDF 1.2 is the default (`build_with_card` reads it), and the RDF-star
+//     opt-out refuses `<<(` by name; the new export under "rdf12" or "" is
+//     byte-identical to `build_with_card`.
 //  3. Blank nodes from separately parsed documents never collide: two builds in
 //     one engine instance and one in a SECOND instance (a fresh module, as a
 //     second worker or page load would be), merged into one store, keep every
 //     blank node distinct. A counter restarted per instance would fail here.
 //
 // Each engine instance is a bare `node:vm` context given Node's Web Crypto as
-// `crypto`, which is exactly the global a browser worker has.
+// `crypto`, which is exactly the global a browser worker has. Its clock stands
+// still: the build record stores the build time to the second, so two builds on
+// either side of a tick would differ in bytes for no reason this check is about.
 import fs from "node:fs";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
@@ -31,10 +34,16 @@ const wasmPath = process.env.RETE_WASM_BINARY || `${root}/web/pkg-nomodules/rete
 
 const t = expect("check_wasm_rdf12");
 
+const STOPPED_CLOCK = `globalThis.Date = class extends Date {
+  constructor(...args) { super(...(args.length ? args : [1.8e12])); }
+  static now() { return 1.8e12; }
+};`;
+
 function engine() {
   const context = vm.createContext({
     console, TextDecoder, TextEncoder, URL, WebAssembly, Uint8Array, crypto: webcrypto,
   });
+  vm.runInContext(STOPPED_CLOCK, context);
   vm.runInContext(fs.readFileSync(gluePath, "utf8"), context, { filename: gluePath });
   context.wasmBytes = fs.readFileSync(wasmPath);
   vm.runInContext("wasm_bindgen.initSync({ module: wasmBytes })", context);
@@ -101,15 +110,20 @@ try {
   t.equal("rdf12 trig statements", trigInfo.quads, 3);
   t.equal("rdf12 trig named graphs", trigInfo.namedGraphs, 1);
 
-  // 2. The default is untouched.
+  // 2. RDF 1.2 is the default; rdf-star is the opt-out.
+  t.equal("default reads RDF 1.2 turtle", JSON.parse(a.info(a.build_with_card(TTL, "ttl", ""))).quads, 7);
   let refusal = "";
-  try { a.build_with_card(TTL, "ttl", ""); } catch (e) { refusal = String(e && e.message || e); }
-  t.match("rdf-star refuses <<( by name", refusal, /rdf12/, "the RDF-star parse must fail and name the flag");
+  try { a.build_with_card_syntax(TTL, "ttl", "", "rdf-star"); } catch (e) { refusal = String(e && e.message || e); }
+  t.match("rdf-star refuses <<( by name", refusal, /rdf12/, "the RDF-star parse must fail and name the way back");
+  if (typeof a.reifier_notice === "function") {
+    t.ok("reifier_notice: << >> with no VERSION", a.reifier_notice("<< <http://e/a> <http://e/b> <http://e/c> >> <http://e/p> <http://e/o> ."));
+    t.ok("reifier_notice: VERSION silences it", !a.reifier_notice('VERSION "1.2"\n<< <http://e/a> <http://e/b> <http://e/c> >> <http://e/p> <http://e/o> .'));
+  }
   let unknown = "";
   try { a.build_with_card_syntax(TTL, "ttl", "", "rdf13"); } catch (e) { unknown = String(e && e.message || e); }
   t.match("unknown syntax refused", unknown, /unknown quoted-triple syntax/);
   const star = `<http://example.test/a> <http://example.test/p> "x" .\n`;
-  for (const [fmt, syntax] of [["nt", "rdf-star"], ["nt", ""], ["ttl", "rdf-star"]]) {
+  for (const [fmt, syntax] of [["nt", "rdf-star"], ["nt", ""], ["ttl", "rdf-star"], ["ttl", "rdf12"], ["ttl", ""]]) {
     const same = Buffer.compare(
       Buffer.from(a.build_with_card_syntax(star, fmt, "", syntax)),
       Buffer.from(a.build_with_card(star, fmt, "")),
@@ -124,7 +138,7 @@ try {
     ...column(a, a.build_with_card_syntax(ANON, "ttl", "", "rdf12"), SUBJECTS, "s"),
     ...column(b, b.build_with_card_syntax(ANON, "ttl", "", "rdf12"), SUBJECTS, "s"),
     // The RDF-star reader (oxttl 0.1, getrandom 0.2) labels `[]` the same way.
-    ...column(b, b.build_with_card(ANON, "ttl", ""), SUBJECTS, "s"),
+    ...column(b, b.build_with_card_syntax(ANON, "ttl", "", "rdf-star"), SUBJECTS, "s"),
   ];
   t.equal("one blank node per document", labels.length, 4);
   t.equal("blank nodes of four parses are distinct", new Set(labels).size, 4,

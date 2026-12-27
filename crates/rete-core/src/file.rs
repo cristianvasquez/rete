@@ -300,7 +300,8 @@ fn compute_label_index(
         let Some(term) = dict.object_term(o) else {
             continue;
         };
-        if !is_literal(&term) {
+        // a sealed value is a reference, nobody's label
+        if !is_literal(&term) || crate::blob::is_ref_token(&term) {
             continue;
         }
         let Some(label) = literal_lexical(&term) else {
@@ -347,7 +348,7 @@ fn compute_label_index(
 pub fn compute_text_index(dict: &Dictionary, triples: &[(u32, u32, u32)]) -> Vec<u8> {
     crate::text_index::build_section(
         dict,
-        &crate::text_index::TextIndexScope::default(),
+        &crate::text_index::TextIndexScope::default().words(),
         triples,
         std::iter::empty(),
         writer_codec(),
@@ -419,6 +420,8 @@ fn compute_predicate_stats(triples: &[(u32, u32, u32)]) -> Vec<crate::meta::Pred
 pub const CODEC_NONE: u8 = 0;
 /// zstd compression (per section).
 pub const CODEC_ZSTD: u8 = 1;
+/// Fast Static Symbol Table (FSST) dictionary chunk compression (`--dict-codec fsst`).
+pub const CODEC_FSST_ZSTD: u8 = 2;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -433,6 +436,15 @@ pub enum FileError {
     Decompress(std::io::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// A file that needs a feature this build does not have.
+    #[error("unsupported .rete feature {0:?}: this Rete build does not know it")]
+    Feature(String),
+    /// A sealed file and the keys it was opened with.
+    #[error("{0}")]
+    Seal(String),
+    /// An age-encrypted file that did not open (see [`crate::age`]).
+    #[error(transparent)]
+    Age(#[from] crate::age::AgeError),
 }
 
 /// The codec the writer uses: zstd when the `compression` feature is on, else
@@ -442,6 +454,15 @@ pub fn writer_codec() -> u8 {
         CODEC_ZSTD
     } else {
         CODEC_NONE
+    }
+}
+
+/// The dictionary chunk codec the writer uses: [`CODEC_FSST_ZSTD`] (`2`) when
+/// [`crate::write_opts::DictCodec::Fsst`] is active, else [`writer_codec`].
+pub fn writer_dict_codec() -> u8 {
+    match crate::write_opts::dict_codec() {
+        crate::write_opts::DictCodec::Fsst => CODEC_FSST_ZSTD,
+        crate::write_opts::DictCodec::Default => writer_codec(),
     }
 }
 
@@ -477,6 +498,7 @@ pub(crate) fn compress(codec: u8, bytes: &[u8]) -> Vec<u8> {
             }
             .expect("zstd encode is infallible in-memory")
         }
+        CODEC_FSST_ZSTD => crate::fsst::compress_one(bytes),
         _ => bytes.to_vec(),
     }
 }
@@ -581,6 +603,7 @@ pub(crate) fn decompress(codec: u8, bytes: &[u8]) -> Result<Vec<u8>, FileError> 
             dec.read_to_end(&mut out).map_err(FileError::Decompress)?;
             Ok(out)
         }
+        CODEC_FSST_ZSTD => crate::fsst::decompress(bytes),
         other => Err(FileError::UnknownCodec(other)),
     }
 }
@@ -673,6 +696,7 @@ pub(crate) fn decompress_bounded(codec: u8, bytes: &[u8], max: u64) -> Result<Ve
                 Ok(out)
             }
         }
+        CODEC_FSST_ZSTD => crate::fsst::decompress_bounded(bytes, max),
         other => Err(FileError::UnknownCodec(other)),
     }
 }
@@ -687,6 +711,15 @@ pub(crate) fn block_raw_len(codec: u8, bytes: &[u8], ceiling: u64) -> Result<u64
             Some(n) => Ok(n),
             None => Ok(decompress_bounded(codec, bytes, ceiling)?.len() as u64),
         },
+        CODEC_FSST_ZSTD => {
+            let n = crate::fsst::frame_raw_len(bytes)?;
+            if n > ceiling {
+                return Err(FileError::Decompress(std::io::Error::other(format!(
+                    "a block of {n} bytes exceeds its section's {ceiling}-byte maximum"
+                ))));
+            }
+            Ok(n)
+        }
         other => Err(FileError::UnknownCodec(other)),
     }
 }
@@ -1116,6 +1149,20 @@ fn encode_chunked_dict_section_ordered(
         r = r2;
     }
 
+    // When FSST dictionary compression is active, train one shared 255-symbol
+    // table across the section body so 4–8 KiB micro-chunks share section-level
+    // symbol learning (identical to `extbuild::RawSectionWriter::finish_chunked`).
+    let fsst_table = (codec == CODEC_FSST_ZSTD).then(|| {
+        let start = (body_start.min(raw.len() as u64)) as usize;
+        crate::fsst::SymbolTable::train_from_slice(&raw[start..])
+    });
+    let compress_chunk = |slice: &[u8]| -> Vec<u8> {
+        match &fsst_table {
+            Some(tbl) => tbl.encode_chunk(slice),
+            None => compress(codec, slice),
+        }
+    };
+
     // Chunks are independent: compress them across all cores, as the index
     // tiles are (`par_iter` keeps the order, so the bytes are unchanged). At a
     // high `--zstd-level` this serial loop was most of a build's wall time.
@@ -1124,13 +1171,13 @@ fn encode_chunked_dict_section_ordered(
         use rayon::prelude::*;
         bounds
             .par_iter()
-            .map(|&(_, s, e)| compress(codec, &raw[s as usize..e as usize]))
+            .map(|&(_, s, e)| compress_chunk(&raw[s as usize..e as usize]))
             .collect()
     };
     #[cfg(not(feature = "parallel"))]
     let compressed: Vec<Vec<u8>> = bounds
         .iter()
-        .map(|&(_, s, e)| compress(codec, &raw[s as usize..e as usize]))
+        .map(|&(_, s, e)| compress_chunk(&raw[s as usize..e as usize]))
         .collect();
     let mut out = Vec::new();
     write_uvarint(&mut out, header.len() as u64);
@@ -2019,7 +2066,7 @@ fn open_index_container_lazy(
     (
         GraphIndex,
         [ByteRange; NUM_PERMS],
-        [Vec<(u32, u32, ByteRange)>; NUM_PERMS],
+        std::sync::Arc<[Vec<(u32, u32, ByteRange)>; NUM_PERMS]>,
     ),
     FileError,
 > {
@@ -2074,8 +2121,9 @@ fn open_index_container_lazy(
     // incomplete and a reset retries) unless the tile arrived whole and its
     // zone map parses. Without the length check, a short read of a raw
     // (uncompressed) tile decoded as a shorter tile and silently lost rows.
+    let tile_ranges = std::sync::Arc::new(tile_ranges);
     let codec = block_codec;
-    let loader_ranges = tile_ranges.clone();
+    let loader_ranges = std::sync::Arc::clone(&tile_ranges);
     let loader_reader = reader.clone();
     let loader: crate::index::TileLoader = Box::new(move |si, ti| {
         let (_, _, range) = loader_ranges.get(si)?.get(ti)?;
@@ -2085,7 +2133,7 @@ fn open_index_container_lazy(
         }
         checked_tile(codec, &bytes)
     });
-    let bulk_ranges = tile_ranges.clone();
+    let bulk_ranges = std::sync::Arc::clone(&tile_ranges);
     let bulk_reader = reader.clone();
     let bulk: crate::index::TileBulkLoader = Box::new(move |si, tis| {
         let section = bulk_ranges.get(si)?;
@@ -2353,7 +2401,8 @@ pub fn write_dataset_with_metadata_v05(
     text_index: &[u8],
 ) -> Vec<u8> {
     let codec = writer_codec();
-    let dict_container = encode_dict_container(dict, codec);
+    let dict_codec = writer_dict_codec();
+    let dict_container = encode_dict_container(dict, dict_codec);
     // This entry point takes a finished section, so it reads the section's own
     // scope block to pick the directory kind (6, or 11 for a partial index) and
     // the header's named-graphs bit.
@@ -2361,15 +2410,19 @@ pub fn write_dataset_with_metadata_v05(
         .then(|| crate::text_index::TextIndex::from_section(text_index, codec).ok())
         .flatten()
         .map(|ti| ti.scope().clone());
-    let text_index_partial = scope
+    let text_index_v2 = scope
         .as_ref()
-        .is_some_and(crate::text_index::TextIndexScope::restricts_predicates);
+        .is_some_and(crate::text_index::TextIndexScope::is_postings);
+    let text_index_partial = !text_index_v2
+        && scope
+            .as_ref()
+            .is_some_and(crate::text_index::TextIndexScope::restricts_predicates);
     let text_index_named = scope
         .as_ref()
         .is_some_and(crate::text_index::TextIndexScope::covers_named_graphs);
     write_dataset_from_parts(
         &dict_container,
-        dict.term_count() as u64,
+        dict.term_count(),
         default_index,
         NamedPart::PerGraph(named),
         has_quads,
@@ -2379,7 +2432,9 @@ pub fn write_dataset_with_metadata_v05(
         metadata,
         text_index,
         text_index_partial,
+        text_index_v2,
         text_index_named,
+        dict_codec,
         codec,
         dict.order(),
     )
@@ -2409,7 +2464,9 @@ pub(crate) fn write_dataset_from_parts(
     metadata: &[u8],
     text_index: &[u8],
     text_index_partial: bool,
+    text_index_v2: bool,
     text_index_named: bool,
+    dict_codec: u8,
     codec: u8,
     term_order: crate::term_order::TermOrder,
 ) -> Vec<u8> {
@@ -2438,9 +2495,11 @@ pub(crate) fn write_dataset_from_parts(
     // kinds 8 and 9, and starts with its own digest instead: a reader older
     // than 0.4.0 does not see kind 11, so a hashed one would make its `verify`
     // call every such file corrupt. A kind-6 index is hashed, as it always was.
-    let text_index_partial = text_index_partial && !text_index.is_empty();
+    let text_index_v2 = text_index_v2 && !text_index.is_empty();
+    let text_index_partial = text_index_partial && !text_index_v2 && !text_index.is_empty();
+    let self_digested = text_index_partial || text_index_v2;
     let digested;
-    let text_index: &[u8] = if text_index_partial {
+    let text_index: &[u8] = if self_digested {
         digested = crate::text_index::with_partial_digest(text_index);
         &digested
     } else {
@@ -2477,7 +2536,7 @@ pub(crate) fn write_dataset_from_parts(
     parts.push(dict_container);
     parts.push(&index_container);
     parts.push(pyramid_meta);
-    if text_len > 0 && !text_index_partial {
+    if text_len > 0 && !self_digested {
         parts.push(text_index);
     }
     if named_len > 0 {
@@ -2523,7 +2582,7 @@ pub(crate) fn write_dataset_from_parts(
         root_dir_len: index_len,
         pyramid_meta_offset: if pyr_len > 0 { pyr_offset } else { 0 },
         pyramid_meta_len: pyr_len,
-        dict_codec: codec,
+        dict_codec,
         block_codec: codec,
         pyramid_levels,
         id_widths: 0,
@@ -2540,6 +2599,7 @@ pub(crate) fn write_dataset_from_parts(
         text_index_offset: if text_len > 0 { text_offset } else { 0 },
         text_index_len: text_len,
         text_index_partial: text_len > 0 && text_index_partial,
+        text_index_v2: text_len > 0 && text_index_v2,
         build_info_offset: 0,
         build_info_len: 0,
         extra_sections: if quad_len > 0 {
@@ -3035,7 +3095,7 @@ pub fn content_hash_parts(header: &Header) -> Vec<(u64, u64)> {
         parts.push((header.pyramid_meta_offset, header.pyramid_meta_len));
     }
     // A kind-11 (predicate-restricted) text index is self-digested instead.
-    if header.text_index_len > 0 && !header.text_index_partial {
+    if header.text_index_len > 0 && !header.text_index_self_digested() {
         parts.push((header.text_index_offset, header.text_index_len));
     }
     if header.named_graphs_len > 0 {
@@ -3165,6 +3225,9 @@ fn self_digested_sections(header: &Header) -> Vec<Section> {
         header
             .section(crate::header::SectionKind::TextIndexPartial)
             .filter(|s| s.length > 0),
+        header
+            .section(crate::header::SectionKind::TextIndexPostings)
+            .filter(|s| s.length > 0),
     ]
     .into_iter()
     .flatten()
@@ -3211,9 +3274,16 @@ fn plan_append(
     let body_end = file_len - MAGIC.len() as u64;
     let mut at = body_end;
     for &(kind, len) in sections {
-        if !matches!(kind, SectionKind::LabelIndex | SectionKind::Schema) {
+        if !matches!(kind, SectionKind::LabelIndex | SectionKind::Schema)
+            && kind != crate::header::BLOB_DATA_05
+            && kind != crate::header::SEAL_05
+            && kind != crate::header::SEAL_INDEX_05
+            && kind != crate::header::SPATIAL_INDEX_05
+            && kind != crate::header::VECTOR_INDEX_05
+            && kind != crate::header::CSR_OPT_05
+        {
             return Err(FileError::Container(
-                "only LABEL_INDEX and SCHEMA sections can be appended",
+                "only LABEL_INDEX, SCHEMA and the in-RAM build's transient 0x08 sections can be appended",
             ));
         }
         if len == 0 {
@@ -3674,7 +3744,7 @@ struct NamedWalk {
 /// **Failure contract** (same as lazy tiles/chunks): a failed read or a
 /// malformed record sets a sticky flag and the accessor returns `None`;
 /// nothing failed is ever memoised, so a later evaluation retries.
-struct LazyNamedGraphs {
+pub(crate) struct LazyNamedGraphs {
     reader: std::sync::Arc<dyn RangeReader + Send + Sync>,
     /// Absolute byte range of the NAMED_GRAPHS section.
     section: ByteRange,
@@ -4064,19 +4134,22 @@ impl LazyNamedGraphs {
 /// unchanged) or walked lazily (the lazy ranged open, where fetching and
 /// decoding every graph's index up front defeated remote laziness: 67 MB
 /// fetched and ~32k indexes built before the first query on a many-graph file).
-enum NamedGraphsSlot {
-    Resident(Vec<(String, GraphIndex)>),
+pub(crate) enum NamedGraphsSlot {
+    Resident(Vec<(String, std::sync::Arc<GraphIndex>)>),
     Lazy(LazyNamedGraphs),
     /// The quad index (kind 10), on every open path: graphs are views over
     /// shared tiles, found through the dictionary and the sorted directory.
     Quad(crate::quad::QuadNamed),
+    /// Another slot with local edits on top of some of its graphs (see
+    /// [`crate::overlay`]).
+    Overlay(Box<crate::overlay::OverlayNamed>),
 }
 
 impl NamedGraphsSlot {
     /// Heap bytes the named-graph directory holds outside any cache: every
     /// walked entry's IRI and range, the walk buffer, and the directories of
     /// the graph indexes currently open (see [`GraphIndex::directory_bytes`]).
-    fn directory_bytes(&self) -> u64 {
+    pub(crate) fn directory_bytes(&self) -> u64 {
         match self {
             NamedGraphsSlot::Resident(v) => v
                 .iter()
@@ -4102,54 +4175,72 @@ impl NamedGraphsSlot {
                 bytes
             }
             NamedGraphsSlot::Quad(q) => q.directory_bytes(),
+            NamedGraphsSlot::Overlay(o) => o.directory_bytes(),
         }
     }
 
-    fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         match self {
             NamedGraphsSlot::Resident(v) => v.len(),
             NamedGraphsSlot::Lazy(l) => l.count(),
             NamedGraphsSlot::Quad(q) => q.count(),
+            NamedGraphsSlot::Overlay(o) => o.count(),
         }
     }
 
     /// `exhaustive` is the walk-demand hint (resident opens ignore it): see
     /// [`LazyNamedGraphs::ensure_meta`]. `dict` names the graphs of a quad
     /// index (their names are dictionary terms there).
-    fn name_at<'a>(&'a self, dict: &Dictionary, i: usize, exhaustive: bool) -> Option<&'a str> {
+    pub(crate) fn name_at<'a>(
+        &'a self,
+        dict: &Dictionary,
+        i: usize,
+        exhaustive: bool,
+    ) -> Option<&'a str> {
         match self {
             NamedGraphsSlot::Resident(v) => v.get(i).map(|(iri, _)| iri.as_str()),
             NamedGraphsSlot::Lazy(l) => l.name_at(i, exhaustive),
             NamedGraphsSlot::Quad(q) => q.name_at(dict, i, exhaustive),
+            NamedGraphsSlot::Overlay(o) => o.name_at(dict, i, exhaustive),
         }
     }
 
     /// [`name_at`](Self::name_at) without keeping the name: a quad-index walk
     /// over many graphs must not memoise one string per graph it passes.
-    fn name_owned(&self, dict: &Dictionary, i: usize, exhaustive: bool) -> Option<String> {
+    pub(crate) fn name_owned(
+        &self,
+        dict: &Dictionary,
+        i: usize,
+        exhaustive: bool,
+    ) -> Option<String> {
         match self {
             NamedGraphsSlot::Quad(q) => q.name_owned(dict, i, exhaustive),
+            NamedGraphsSlot::Overlay(o) => o.name_owned(dict, i, exhaustive),
             _ => self.name_at(dict, i, exhaustive).map(str::to_owned),
         }
     }
 
-    fn graph_at<'a>(
+    pub(crate) fn graph_at<'a>(
         &'a self,
         dict: &Dictionary,
         i: usize,
         exhaustive: bool,
     ) -> Option<(&'a str, &'a GraphIndex)> {
         match self {
-            NamedGraphsSlot::Resident(v) => v.get(i).map(|(iri, g)| (iri.as_str(), g)),
+            NamedGraphsSlot::Resident(v) => v.get(i).map(|(iri, g)| (iri.as_str(), &**g)),
             NamedGraphsSlot::Lazy(l) => l.graph_at(i, exhaustive),
             NamedGraphsSlot::Quad(q) => q.graph_at(dict, i, exhaustive),
+            NamedGraphsSlot::Overlay(o) => o.graph_at(dict, i, exhaustive),
         }
     }
 
-    fn find<'a>(&'a self, dict: &Dictionary, iri: &str) -> Option<&'a GraphIndex> {
+    pub(crate) fn find<'a>(&'a self, dict: &Dictionary, iri: &str) -> Option<&'a GraphIndex> {
         match self {
             NamedGraphsSlot::Quad(q) => q.find(dict, iri),
-            NamedGraphsSlot::Resident(v) => v.iter().find(|(name, _)| name == iri).map(|(_, g)| g),
+            NamedGraphsSlot::Overlay(o) => o.find(dict, iri),
+            NamedGraphsSlot::Resident(v) => {
+                v.iter().find(|(name, _)| name == iri).map(|(_, g)| &**g)
+            }
             NamedGraphsSlot::Lazy(l) => {
                 // Walk headers only until the IRI matches; decode just that
                 // graph's index. An absent IRI costs a full header walk — the
@@ -4165,8 +4256,9 @@ impl NamedGraphsSlot {
         }
     }
 
-    fn load_incomplete(&self) -> bool {
+    pub(crate) fn load_incomplete(&self) -> bool {
         match self {
+            NamedGraphsSlot::Overlay(o) => o.load_incomplete(),
             NamedGraphsSlot::Resident(v) => v.iter().any(|(_, g)| g.load_incomplete()),
             NamedGraphsSlot::Lazy(l) => {
                 if l.failed.load(std::sync::atomic::Ordering::Relaxed) {
@@ -4180,8 +4272,9 @@ impl NamedGraphsSlot {
         }
     }
 
-    fn reset_load_failures(&self) {
+    pub(crate) fn reset_load_failures(&self) {
         match self {
+            NamedGraphsSlot::Overlay(o) => o.reset_load_failures(),
             NamedGraphsSlot::Resident(v) => {
                 for (_, g) in v {
                     g.reset_load_failure();
@@ -4192,6 +4285,55 @@ impl NamedGraphsSlot {
                 l.for_each_opened(|g| g.reset_load_failure());
             }
             NamedGraphsSlot::Quad(q) => q.reset_load_failures(),
+        }
+    }
+
+    /// Cap the tile cache of the graphs that re-fault their tiles.
+    pub(crate) fn set_tile_cap(&self, cap: u64) {
+        match self {
+            NamedGraphsSlot::Lazy(lazy) => lazy.set_tile_cap(cap),
+            // Every quad-index view, and the tiles they share, re-fault
+            // through loaders — on every open path — so they take the cap too.
+            NamedGraphsSlot::Quad(q) => q.set_tile_cap(cap),
+            NamedGraphsSlot::Overlay(o) => o.set_tile_cap(cap),
+            NamedGraphsSlot::Resident(_) => {}
+        }
+    }
+
+    /// Drop graph `iri`'s decoded index, when it can be re-opened.
+    pub(crate) fn release(&mut self, dict: &Dictionary, iri: &str) {
+        match self {
+            NamedGraphsSlot::Lazy(lazy) => lazy.release(iri),
+            NamedGraphsSlot::Quad(q) => q.release(dict, iri),
+            NamedGraphsSlot::Overlay(o) => o.release(dict, iri),
+            NamedGraphsSlot::Resident(_) => {}
+        }
+    }
+
+    /// Graph `i`'s index as a handle the caller keeps: shared for a resident
+    /// graph, opened afresh (not memoised here) otherwise. What a graph with
+    /// local edits on top reads ([`crate::overlay`]).
+    pub(crate) fn graph_handle(&self, i: usize) -> Option<std::sync::Arc<GraphIndex>> {
+        match self {
+            NamedGraphsSlot::Resident(v) => v.get(i).map(|(_, g)| std::sync::Arc::clone(g)),
+            NamedGraphsSlot::Lazy(l) => {
+                l.ensure_meta(i, false)?;
+                let (_, range) = l.entry(i)?.meta.get()?;
+                l.open_graph(*range).map(std::sync::Arc::new)
+            }
+            NamedGraphsSlot::Quad(q) => q.transient_view(i, u64::MAX).map(std::sync::Arc::new),
+            NamedGraphsSlot::Overlay(_) => None,
+        }
+    }
+
+    /// The ordinal of the graph named `iri`: a dictionary lookup on a quad
+    /// index, a walk of the names otherwise.
+    pub(crate) fn ordinal_of(&self, dict: &Dictionary, iri: &str) -> Option<usize> {
+        match self {
+            NamedGraphsSlot::Quad(q) => q.ordinal_of_iri(dict, iri),
+            NamedGraphsSlot::Resident(v) => v.iter().position(|(name, _)| name == iri),
+            NamedGraphsSlot::Lazy(l) => (0..l.count()).find(|&i| l.name_at(i, false) == Some(iri)),
+            NamedGraphsSlot::Overlay(_) => None,
         }
     }
 
@@ -4214,29 +4356,47 @@ impl NamedGraphsSlot {
         }
         Ok(NamedGraphsSlot::Resident(if header.named_graphs_len > 0 {
             per_graph()?
+                .into_iter()
+                .map(|(iri, g)| (iri, std::sync::Arc::new(g)))
+                .collect()
         } else {
             Vec::new()
         }))
     }
 }
 
+/// What [`Rete::verify_sealed`] found.
+#[derive(Debug, Default, Clone)]
+pub struct SealCheck {
+    /// Items that opened.
+    pub opened: u64,
+    /// Items of a slot no key was given for.
+    pub skipped: u64,
+    /// Items that did not open, each described.
+    pub failed: Vec<String>,
+}
+
 /// A read-only, in-memory view over a `.rete` file image.
 pub struct Rete {
-    header: Header,
-    dict: Dictionary,
-    index: std::sync::Arc<GraphIndex>,
+    pub(crate) header: Header,
+    pub(crate) dict: Dictionary,
+    pub(crate) index: std::sync::Arc<GraphIndex>,
     index_section_ranges: [ByteRange; NUM_PERMS],
     /// Per-permutation tile directories as absolute file ranges
     /// (`(min_a, max_a, compressed-tile range)`), for provenance. Empty for
     /// pre-tiling (v0.1) files.
-    tile_ranges: [Vec<(u32, u32, ByteRange)>; NUM_PERMS],
+    tile_ranges: std::sync::Arc<[Vec<(u32, u32, ByteRange)>; NUM_PERMS]>,
     pyramid: PyramidSlot,
     text_index: TextIndexSlot,
     /// The LABEL_INDEX section (kind 8), if any.
     labels: SectionSlot<crate::label_index::LabelIndex>,
     /// The SCHEMA section (kind 9), if any.
     schema: SectionSlot<crate::schema_section::SchemaMeta>,
-    named_graphs: NamedGraphsSlot,
+    /// The spatial WKB + Hilbert R-tree index (`0x08`), if any.
+    spatial: SectionSlot<crate::spatial_index::SpatialIndex>,
+    /// The quantized IVF vector ANN index (`0x08`), if any.
+    vectors: SectionSlot<crate::vector_index::VectorIndex>,
+    pub(crate) named_graphs: NamedGraphsSlot,
     /// Raw bytes of the metadata section (empty if the file has none). The
     /// application layer decodes this (the CLI stores a JSON Dataset Card here).
     /// Only [`Rete::open`] populates it; [`Rete::open_ranged`] leaves it empty to
@@ -4254,17 +4414,36 @@ pub struct Rete {
     /// Bytes a query's `COUNT(DISTINCT …)` set may hold before it spills to
     /// disk — see [`Rete::spill_threshold`].
     spill_threshold: std::sync::atomic::AtomicU64,
+    /// Active byte budget configured via [`Rete::set_memory_budget`]
+    /// (`u64::MAX` when unlimited).
+    memory_budget: std::sync::atomic::AtomicU64,
     /// The file is read lazily through a reader whose reads are round trips
     /// (not [`RangeReader::is_local`]): see [`Rete::reads_are_remote`].
     remote_reads: std::sync::atomic::AtomicBool,
+    /// The reader can only be used from the thread that opened it: see
+    /// [`Rete::set_reads_thread_bound`].
+    thread_bound_reads: std::sync::atomic::AtomicBool,
     /// The open `0x06` file (header, root, reader), for a `0x06` open.
     v06: Option<std::sync::Arc<crate::v06::open::V06File>>,
+    /// The `0x08` typed physical literal & value zone-map accelerator (`P_VALUES`).
+    typed_values: Option<std::sync::Arc<crate::typed_values::TypedValues>>,
+    /// 64-bit hybrid default-graph index reader when `Header06::id_widths != 0`.
+    pub(crate) index64: Option<std::sync::Arc<crate::id64::Index64>>,
 }
 
 impl Rete {
     /// Parse a full file image (v0 loads everything; a range-reading client
     /// will fetch only the sections it needs â€” same container format).
     pub fn open(bytes: &[u8]) -> Result<Self, FileError> {
+        match crate::age::detect(bytes) {
+            crate::age::Detect::Plain => {}
+            crate::age::Detect::Armored => return Err(crate::age::AgeError::Armored.into()),
+            // An age file: decrypt it whole with the installed identities.
+            crate::age::Detect::Age => {
+                let ids = crate::age::installed_identities().unwrap_or_default();
+                return Self::open(&crate::age::decrypt_all(bytes, &ids)?);
+            }
+        }
         #[cfg(feature = "v06-parity")]
         if let Some(v6) = parity_image(bytes) {
             return Self::open(&v6);
@@ -4349,8 +4528,11 @@ impl Rete {
             Vec::new()
         };
 
-        let tile_ranges =
-            tile_file_ranges(index_bytes, header.root_dir_offset, &index_section_ranges);
+        let tile_ranges = std::sync::Arc::new(tile_file_ranges(
+            index_bytes,
+            header.root_dir_offset,
+            &index_section_ranges,
+        ));
         Ok(Self {
             header,
             dict,
@@ -4361,13 +4543,19 @@ impl Rete {
             text_index,
             labels,
             schema,
+            spatial: SectionSlot::Resident(None),
+            vectors: SectionSlot::Resident(None),
             named_graphs,
             metadata,
             service_client: None,
             service_error: std::sync::Mutex::new(None),
             spill_threshold: std::sync::atomic::AtomicU64::new(u64::MAX),
+            memory_budget: std::sync::atomic::AtomicU64::new(u64::MAX),
             remote_reads: std::sync::atomic::AtomicBool::new(false),
+            thread_bound_reads: std::sync::atomic::AtomicBool::new(false),
             v06: None,
+            typed_values: None,
+            index64: None,
         })
     }
 
@@ -4527,6 +4715,104 @@ impl Rete {
         &self.dict
     }
 
+    /// Give a sealed file its keys ([`crate::seal`]); each is matched by key id
+    /// to a slot, and one that matches none is an error naming its id. Values
+    /// of those slots then read back as the original `xsd:base64Binary`
+    /// literals. Replaces keys given before (or installed with
+    /// [`crate::seal::install_keys`]).
+    pub fn set_seal_keys(&self, keys: &[crate::seal::SealKey]) -> Result<(), FileError> {
+        match self.dict.blobs() {
+            Some(b) if !b.slots().is_empty() => b.set_keys(keys, true).map_err(FileError::Seal),
+            _ => crate::seal::match_keys(&[], keys, true)
+                .map(|_| ())
+                .map_err(FileError::Seal),
+        }
+    }
+
+    /// Open every sealed item the keys given cover ([`crate::seal`]): the check
+    /// `rete verify --key` runs. Items of a slot with no key are counted as
+    /// skipped; each that fails to open is described.
+    pub fn verify_sealed(&self) -> SealCheck {
+        let mut c = SealCheck::default();
+        let Some(store) = self.dict.blobs() else {
+            return c;
+        };
+        // The blind index, as a file lists it: every entry once, by slot and salt.
+        let mut indexed: std::collections::HashMap<(u8, [u8; 16]), u32> =
+            std::collections::HashMap::new();
+        if let Some(ix) = store.index() {
+            match ix.entries() {
+                Ok(es) => {
+                    let mut last: Option<(u8, [u8; 16])> = None;
+                    for (slot, salt, id) in es {
+                        if last.is_some_and(|l| l >= (slot, salt)) {
+                            c.failed
+                                .push("the seal index is not sorted by salt".to_string());
+                            break;
+                        }
+                        last = Some((slot, salt));
+                        indexed.insert((slot, salt), id);
+                    }
+                }
+                Err(e) => c.failed.push(format!("the seal index cannot be read: {e}")),
+            }
+        }
+        let mut literals = 0usize;
+        self.dict.for_each_object_raw_id(|oid, t| {
+            let Some(r) = crate::seal::SealedRef::parse_token(t) else {
+                return;
+            };
+            if r.is_literal() {
+                literals += 1;
+                let listed = |salt: &[u8; 16]| indexed.get(&(r.slot, *salt)).copied();
+                match store.open_literal(&r) {
+                    None => c.skipped += 1,
+                    Some(Ok(tok)) => {
+                        c.opened += 1;
+                        // the key gives the salt: the index must list this term
+                        if let Some(key) = store.key_for_slot(r.slot) {
+                            if listed(&crate::seal::literal_salt(&key, &tok)) != Some(oid) {
+                                c.failed.push(format!(
+                                    "sealed literal at slot {} offset {}: the seal index does not list it",
+                                    r.slot, r.rel
+                                ));
+                            }
+                        }
+                    }
+                    Some(Err(e)) => c.failed.push(e),
+                }
+                return;
+            }
+            match store.open_sealed(&r) {
+                None => c.skipped += 1,
+                Some(Ok(_)) => c.opened += 1,
+                Some(Err(e)) => c.failed.push(e),
+            }
+        });
+        if literals != indexed.len() {
+            c.failed.push(format!(
+                "the seal index lists {} literal(s), the dictionary holds {literals}",
+                indexed.len()
+            ));
+        }
+        c
+    }
+
+    /// The seal section of a sealed file: its slots, the predicates it sealed and
+    /// the base64 slot. `None` when the file is not sealed or the section is
+    /// not readable.
+    pub fn seal_info(&self) -> Option<crate::seal::SectionInfo> {
+        self.v06.as_ref()?.seal_info().ok()
+    }
+
+    /// The key slots of a sealed file (empty when it is not sealed).
+    pub fn seal_slots(&self) -> Vec<crate::seal::Slot> {
+        self.dict
+            .blobs()
+            .map(|b| b.slots().to_vec())
+            .unwrap_or_default()
+    }
+
     /// The pyramid metadata (summary graph + tiles), if the file has a pyramid.
     pub fn pyramid(&self) -> Option<&PyramidMeta> {
         match &self.pyramid {
@@ -4632,6 +4918,26 @@ impl Rete {
         self.labels.get()
     }
 
+    /// Whether the file carries a spatial WKB + Hilbert R-tree section (`P_SPATIAL`).
+    pub fn has_spatial_index(&self) -> bool {
+        self.header.spatial_index_section().is_some()
+    }
+
+    /// The spatial WKB + Hilbert R-tree index, faulting its root metadata on first access.
+    pub fn spatial_index(&self) -> Option<&crate::spatial_index::SpatialIndex> {
+        self.spatial.get()
+    }
+
+    /// Whether the file carries a quantized IVF vector ANN section (`P_VECTORS`).
+    pub fn has_vector_index(&self) -> bool {
+        self.header.vector_index_section().is_some()
+    }
+
+    /// The quantized IVF vector ANN index, faulting its root metadata on first access.
+    pub fn vector_index(&self) -> Option<&crate::vector_index::VectorIndex> {
+        self.vectors.get()
+    }
+
     /// Prefix-search the labels: the subjects whose label starts with `prefix`
     /// (case-insensitive), as `(label, subject term)`, capped at `limit`.
     /// Reads the LABEL_INDEX section when the file has one (every labelled
@@ -4695,7 +5001,22 @@ impl Rete {
     /// the lazy remote path — a search is an explicit read, and only the queried
     /// posting lists are fetched, not the whole index.
     pub fn text_search(&self, words: &[&str], prefix: Option<&str>, limit: usize) -> Vec<String> {
-        text_search_in(self.text_index(), &self.dict, words, prefix, limit)
+        let named = match self.quad_named() {
+            Some(q) => NamedSrc::Quad(q),
+            None if self.named_graph_count() > 0 => NamedSrc::Graphs(self),
+            None => NamedSrc::None,
+        };
+        text_search_in(
+            self.text_index(),
+            Some(SubjectSource {
+                index: &self.index,
+                named,
+            }),
+            &self.dict,
+            words,
+            prefix,
+            limit,
+        )
     }
 
     /// The default-graph permutation index.
@@ -4926,7 +5247,13 @@ impl Rete {
                 }
                 dict.prefetch_terms_batched(&nodes, &preds, prefetch_batch);
             }
-            dict.resolve_window(ids, resolver, |s, p, o| f(s, p, o));
+            dict.resolve_window(ids, resolver, |s, p, o| {
+                if crate::blob::is_ref_token(o) {
+                    f(s, p, &dict.expand_blob(o.to_string()))
+                } else {
+                    f(s, p, o)
+                }
+            });
             ids.clear();
         };
         for t in index.scan_iter(pattern) {
@@ -5147,15 +5474,6 @@ impl Rete {
             probes -= 1;
             let hits = index.match_pattern((Some(sid), None, None));
             if hits.is_empty() {
-                // No triples at this id: jump to the next subject the index
-                // holds (the tile's group directory knows it), instead of
-                // stepping through absent ids one at a time. That is what keeps
-                // a quad-index view — whose tile shared with other graphs has
-                // the conservative range `0..=u32::MAX` — from probing four
-                // billion ids. Only when that lookup cannot answer (a failed
-                // fetch, already recorded) does it fall back to the directory:
-                // if the id falls in a hole BETWEEN tiles, jump to the next
-                // tile's first id.
                 match index.next_leading(IndexPermutation::Spo.section_index(), sid) {
                     Some(next) if next > sid => {
                         sid = next;
@@ -5309,6 +5627,11 @@ impl Rete {
     pub fn named_graph_transient(&self, i: usize) -> Option<GraphIndex> {
         match &self.named_graphs {
             NamedGraphsSlot::Quad(q) => q.transient_view(i, TRANSIENT_GRAPH_QUADS),
+            // A graph the edits do not touch is its base's.
+            NamedGraphsSlot::Overlay(o) => match o.untouched_base(i)? {
+                NamedGraphsSlot::Quad(q) => q.transient_view(i, TRANSIENT_GRAPH_QUADS),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -5504,6 +5827,10 @@ impl Rete {
     /// open touches at most 4 ranges (header, dictionary, index, pyramid-meta).
     pub fn open_ranged<R: RangeReader>(reader: &R) -> Result<Self, FileError> {
         let head = reader.read_at(0, (HEADER_LEN as u64).min(reader.len()))?;
+        if crate::age::detect(&head) != crate::age::Detect::Plain {
+            // An age file is decrypted whole, then opened from memory.
+            return Self::open(&reader.read_at(0, reader.len())?);
+        }
         if crate::v06::open::is_v06(&head) {
             // The eager path reads the whole image — the rest of it, in one
             // more request — and a 0x06 one then opens from memory.
@@ -5569,8 +5896,11 @@ impl Rete {
         // The metadata section (Dataset Card) is deliberately NOT fetched here:
         // a ranged query open keeps to its small range budget. Use `Rete::open`
         // (or a dedicated card fetch) when the card is actually needed.
-        let tile_ranges =
-            tile_file_ranges(&index_bytes, header.root_dir_offset, &index_section_ranges);
+        let tile_ranges = std::sync::Arc::new(tile_file_ranges(
+            &index_bytes,
+            header.root_dir_offset,
+            &index_section_ranges,
+        ));
         Ok(Self {
             header,
             dict,
@@ -5581,13 +5911,19 @@ impl Rete {
             text_index,
             labels,
             schema,
+            spatial: SectionSlot::Resident(None),
+            vectors: SectionSlot::Resident(None),
             named_graphs,
             metadata: Vec::new(),
             service_client: None,
             service_error: std::sync::Mutex::new(None),
             spill_threshold: std::sync::atomic::AtomicU64::new(u64::MAX),
+            memory_budget: std::sync::atomic::AtomicU64::new(u64::MAX),
             remote_reads: std::sync::atomic::AtomicBool::new(false),
+            thread_bound_reads: std::sync::atomic::AtomicBool::new(false),
             v06: None,
+            typed_values: None,
+            index64: None,
         })
     }
 
@@ -5604,14 +5940,65 @@ impl Rete {
         let f = std::sync::Arc::new(crate::v06::open::V06File::open(reader.clone(), first)?);
         let header = crate::v06::logical_header(&f.h);
         let rc = reader.concurrency();
-        let dict = f.dictionary([true; 4])?;
+        let mut dict = f.dictionary([true; 4])?;
+        let installed = crate::seal::installed_keys();
+        if f.h.flags & crate::v06::F_BLOBS != 0 {
+            if let Some(r) = f.section(crate::v06::kind::BLOB_DATA) {
+                let mut store = crate::blob::BlobStore::new(reader.clone(), r.offset, r.len);
+                if f.section(crate::v06::kind::SEAL).is_some() {
+                    let info = f.seal_info()?;
+                    store = store
+                        .with_sealed_predicates(&info.predicates)
+                        .with_slots(info.slots);
+                    if let Some(r) = f.section(crate::v06::kind::SEAL_INDEX) {
+                        let index = crate::seal::SealIndex::open(reader.clone(), r.offset, r.len)
+                            .map_err(FileError::Container)?;
+                        store = store.with_index(index);
+                    }
+                    if let Some(i) = &installed {
+                        store.set_keys(&i.keys, i.strict).map_err(FileError::Seal)?;
+                    }
+                }
+                dict = dict.with_blobs(store);
+            }
+        }
+        if f.section(crate::v06::kind::SEAL).is_none() {
+            // A key was given and there is nothing for it to open.
+            if let Some(i) = installed.filter(|i| i.strict) {
+                crate::seal::match_keys(&[], &i.keys, true).map_err(FileError::Seal)?;
+            }
+        }
         let index = std::sync::Arc::new(f.index(rc)?);
+        let index64 = if f.h.id_widths != 0 {
+            Some(std::sync::Arc::new(f.index64()?))
+        } else {
+            None
+        };
         dict.wire_derived(index.clone());
         let (pyramid, text_index, labels, schema) = v06_slots(&f);
+        let spatial = if f.h.has(crate::v06::P_SPATIAL) {
+            let a = f.clone();
+            SectionSlot::Lazy {
+                loader: Box::new(move || a.spatial_index()?.ok()),
+                cell: std::sync::OnceLock::new(),
+            }
+        } else {
+            SectionSlot::Resident(None)
+        };
+        let vectors = if f.h.has(crate::v06::P_VECTORS) {
+            let a = f.clone();
+            SectionSlot::Lazy {
+                loader: Box::new(move || a.vector_index()?.ok()),
+                cell: std::sync::OnceLock::new(),
+            }
+        } else {
+            SectionSlot::Resident(None)
+        };
         let named_graphs = match f.quad(rc) {
             Some(q) => NamedGraphsSlot::Quad(q?),
             None => NamedGraphsSlot::Resident(Vec::new()),
         };
+        let typed_values = f.typed_values()?;
         let rete = Self {
             header,
             dict,
@@ -5622,13 +6009,19 @@ impl Rete {
             text_index,
             labels,
             schema,
+            spatial,
+            vectors,
             named_graphs,
             metadata: Vec::new(),
             service_client: None,
             service_error: std::sync::Mutex::new(None),
             spill_threshold: std::sync::atomic::AtomicU64::new(u64::MAX),
+            memory_budget: std::sync::atomic::AtomicU64::new(u64::MAX),
             remote_reads: std::sync::atomic::AtomicBool::new(false),
+            thread_bound_reads: std::sync::atomic::AtomicBool::new(false),
             v06: Some(f),
+            typed_values,
+            index64,
         };
         #[cfg(not(target_arch = "wasm32"))]
         if budget {
@@ -5645,6 +6038,45 @@ impl Rete {
     /// The open `0x06` file (header, root, reader), `None` for a `0x05` open.
     pub fn v06(&self) -> Option<&crate::v06::open::V06File> {
         self.v06.as_deref()
+    }
+
+    /// The `0x09` shape-columnar subject order, when the file carries one.
+    pub fn shape_order(&self) -> Option<Result<crate::v06::shape::ShapeOrder<'_>, FileError>> {
+        let f = self.v06()?;
+        match crate::v06::shape::ShapeOrder::open(&*f.reader, &f.h, &f.root) {
+            Ok(Some(so)) => Some(Ok(so)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// The `0x08` typed physical literal & value zone-map accelerator
+    /// (`--typed-values`, `P_VALUES`), if present on this file.
+    pub fn typed_values(&self) -> Option<&crate::typed_values::TypedValues> {
+        self.typed_values.as_deref()
+    }
+
+    /// 64-bit hybrid default-graph index reader (`Some` iff `Header06::id_widths != 0`).
+    pub fn index64(&self) -> Option<&crate::id64::Index64> {
+        self.index64.as_deref()
+    }
+
+    /// Whether this file carries an on-disk paged CSR adjacency section (`P_CSR`)
+    /// with no local SQLite overlay edits on top.
+    pub fn has_csr(&self) -> bool {
+        self.dict.overlay.is_none()
+            && self.index.delta.is_none()
+            && self.v06.as_ref().is_some_and(|f| f.paged_csr().is_some())
+    }
+
+    /// Lazy out-of-core [`crate::csr_section::PagedCsr`] reader for this file's
+    /// paged CSR adjacency section (`P_CSR`), or `None` when the file was not
+    /// built with `--csr` (or has local overlay edits).
+    pub fn paged_csr(&self) -> Option<crate::csr_section::PagedCsr> {
+        if self.dict.overlay.is_some() || self.index.delta.is_some() {
+            return None;
+        }
+        self.v06.as_ref()?.paged_csr().cloned()
     }
 
     /// Open via an **owned** [`RangeReader`] with lazy tile faulting (tiled
@@ -5673,7 +6105,9 @@ impl Rete {
         first_read: u64,
     ) -> Result<Self, FileError> {
         let remote = !reader.is_local();
-        let rete = Self::open_ranged_lazy_inner(reader, first_read)?;
+        // A reader that does not tell `guard` what it fetches is told for it.
+        let rete =
+            Self::open_ranged_lazy_inner(crate::reader::FetchCounted::new(reader), first_read)?;
         rete.remote_reads
             .store(remote, std::sync::atomic::Ordering::Relaxed);
         Ok(rete)
@@ -5687,6 +6121,21 @@ impl Rete {
     /// read-ahead when each read is a request.
     pub fn reads_are_remote(&self) -> bool {
         self.remote_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Declare that this file's reader can only be used from the thread that
+    /// holds it, so no query may fan out over threads. The browser's local
+    /// `File` is such a source: a `Blob` handle belongs to the JS realm of one
+    /// worker, and another thread cannot read it. Default: not bound.
+    pub fn set_reads_thread_bound(&self, bound: bool) {
+        self.thread_bound_reads
+            .store(bound, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// See [`Rete::set_reads_thread_bound`].
+    pub fn reads_thread_bound(&self) -> bool {
+        self.thread_bound_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn open_ranged_lazy_inner<R: RangeReader + Send + Sync + 'static>(
@@ -5705,6 +6154,19 @@ impl Rete {
                     std::sync::Arc::new(crate::reader::BytesReader(std::sync::Arc::from(v6)));
                 let head = r.read_at(0, crate::v06::FIRST_READ.min(r.len()))?;
                 return Self::open_v06(r, &head, true);
+            }
+        }
+        match crate::age::detect(&first) {
+            crate::age::Detect::Plain => {}
+            crate::age::Detect::Armored => return Err(crate::age::AgeError::Armored.into()),
+            // An age file: the engine reads its plaintext through an
+            // `AgeReader`, which keeps the ciphertext first read.
+            crate::age::Detect::Age => {
+                let ids = crate::age::installed_identities().unwrap_or_default();
+                let plain = crate::age::AgeReader::open_with_prefix(reader, first.to_vec(), &ids)?;
+                let plain: std::sync::Arc<dyn RangeReader + Send + Sync> =
+                    std::sync::Arc::new(plain);
+                return Self::open_ranged_lazy_inner(plain, first_read);
             }
         }
         let reader = crate::reader::PrefixReader::new(reader, first.clone());
@@ -5817,13 +6279,19 @@ impl Rete {
             text_index,
             labels,
             schema,
+            spatial: SectionSlot::Resident(None),
+            vectors: SectionSlot::Resident(None),
             named_graphs,
             metadata: Vec::new(),
             service_client: None,
             service_error: std::sync::Mutex::new(None),
             spill_threshold: std::sync::atomic::AtomicU64::new(u64::MAX),
+            memory_budget: std::sync::atomic::AtomicU64::new(u64::MAX),
             remote_reads: std::sync::atomic::AtomicBool::new(false),
+            thread_bound_reads: std::sync::atomic::AtomicBool::new(false),
             v06: None,
+            typed_values: None,
+            index64: None,
         };
         // A lazy open is the path for files too big to read whole, and the
         // one a long-lived session (relay, Python/R/Java clients, `rete serve`)
@@ -5850,6 +6318,7 @@ impl Rete {
     /// evaluating and turn it into an error.
     pub fn index_incomplete(&self) -> bool {
         self.index.load_incomplete()
+            || self.index64.as_ref().is_some_and(|i| i.load_incomplete())
             || self.dict.load_incomplete()
             || self.named_graphs.load_incomplete()
     }
@@ -5863,6 +6332,9 @@ impl Rete {
     /// evaluation simply retries the fetch.
     pub fn reset_load_failures(&self) {
         self.index.reset_load_failure();
+        if let Some(i64_idx) = &self.index64 {
+            i64_idx.reset_load_failure();
+        }
         self.dict.reset_load_failure();
         self.named_graphs.reset_load_failures();
     }
@@ -5899,6 +6371,8 @@ impl Rete {
     /// heap), for `RETE_OPEN_DEBUG` logging.
     pub fn set_memory_budget(&self, budget: Option<u64>) -> MemoryBudget {
         let total = budget.unwrap_or(u64::MAX);
+        self.memory_budget
+            .store(total, std::sync::atomic::Ordering::Relaxed);
         self.set_spill_threshold(budget.map(spill_threshold_for));
         let mut split = split_memory_budget(total);
         let fixed = if total == u64::MAX {
@@ -5918,13 +6392,7 @@ impl Rete {
         // cap; small resident ones stay unlimited (bounded by size + per-slot
         // release). Combined with `release_named_graph`, a many-graph dump holds
         // one graph's tiles at a time, each capped.
-        match &self.named_graphs {
-            NamedGraphsSlot::Lazy(lazy) => lazy.set_tile_cap(split.tile_cache),
-            // Every quad-index view, and the tiles they share, re-fault
-            // through loaders — on every open path — so they take the cap too.
-            NamedGraphsSlot::Quad(q) => q.set_tile_cap(split.tile_cache),
-            NamedGraphsSlot::Resident(_) => {}
-        }
+        self.named_graphs.set_tile_cap(split.tile_cache);
         if std::env::var("RETE_OPEN_DEBUG").is_ok() {
             eprintln!(
                 "[memory-budget] total={} dict_cache={} tile_cache={} block_cache={} fixed={:.1}MiB",
@@ -5940,6 +6408,18 @@ impl Rete {
             );
         }
         split
+    }
+
+    /// The active byte budget last configured via
+    /// [`set_memory_budget`](Self::set_memory_budget), or `None` when unlimited.
+    pub fn memory_budget(&self) -> Option<u64> {
+        match self
+            .memory_budget
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            u64::MAX => None,
+            b => Some(b),
+        }
     }
 
     /// How many bytes a query's `COUNT(DISTINCT …)` keeps in memory before it
@@ -6004,38 +6484,25 @@ impl Rete {
     /// tile directory) on a later access — the same lazy contract as a chunk
     /// that was never faulted.
     pub fn release_named_graph(&mut self, iri: &str) {
-        match &mut self.named_graphs {
-            NamedGraphsSlot::Lazy(lazy) => lazy.release(iri),
-            NamedGraphsSlot::Quad(q) => q.release(&self.dict, iri),
-            NamedGraphsSlot::Resident(_) => {}
-        }
+        self.named_graphs.release(&self.dict, iri);
     }
 
-    fn resolve_query_pattern(
+    pub(crate) fn resolve_query_pattern(
         &self,
         s: Option<&str>,
         p: Option<&str>,
         o: Option<&str>,
     ) -> Option<Pattern> {
         let sid = match s {
-            Some(t) => match self.dict.subject_id(t) {
-                Some(id) => Some(id),
-                None => return None,
-            },
+            Some(t) => Some(self.dict.subject_id(t)?),
             None => None,
         };
         let pid = match p {
-            Some(t) => match self.dict.predicate_id(t) {
-                Some(id) => Some(id),
-                None => return None,
-            },
+            Some(t) => Some(self.dict.predicate_id(t)?),
             None => None,
         };
         let oid = match o {
-            Some(t) => match self.dict.object_id(t) {
-                Some(id) => Some(id),
-                None => return None,
-            },
+            Some(t) => Some(self.dict.object_id(t)?),
             None => None,
         };
         Some((sid, pid, oid))
@@ -6149,6 +6616,9 @@ impl Rete {
     /// matching triples resolved back to terms. A bound term that is unknown to
     /// the dictionary yields no matches.
     pub fn query(&self, s: Option<&str>, p: Option<&str>, o: Option<&str>) -> Vec<TermTriple> {
+        if let Some(i64_idx) = &self.index64 {
+            return i64_idx.query_terms(&self.dict, s, p, o);
+        }
         self.query_with_provenance(s, p, o)
             .into_iter()
             .map(|m| m.terms)
@@ -6169,6 +6639,11 @@ impl Rete {
         p: Option<&str>,
         o: Option<&str>,
     ) -> Vec<TermTriple> {
+        if graph.is_none() {
+            if let Some(i64_idx) = &self.index64 {
+                return i64_idx.query_terms(&self.dict, s, p, o);
+            }
+        }
         let pattern = match self.resolve_query_pattern(s, p, o) {
             Some(pattern) => pattern,
             None => return Vec::new(),
@@ -6350,6 +6825,7 @@ fn v06_query_ranged<R: RangeReader>(
         reader.read_at(HEADER_LEN as u64, root_end - HEADER_LEN as u64)?
     };
     let root = Root06::decode(&root_bytes, h.internal_codec)?;
+    root.check_features(h.flags)?;
     let dict = root.section(kind::DICT_DATA).and_then(|d| d.abs(&h).ok());
     // The open below reads only the 1 KiB it must (not the 64 KiB first
     // read): what it needs past that is the front and the dictionary, here.
@@ -6727,8 +7203,14 @@ fn v06_layout(f: &crate::v06::open::V06File) -> Vec<LayoutSegment> {
             crate::v06::kind::INDEX_DATA => "tile",
             crate::v06::kind::QUAD_DATA => "named-graphs",
             crate::v06::kind::LABEL_DATA => "label-index",
-            crate::v06::kind::TEXT_DATA => "text-index",
+            crate::v06::kind::TEXT_DATA | crate::v06::kind::TEXT2_DATA => "text-index",
             crate::v06::kind::PYRAMID => "pyramid",
+            crate::v06::kind::BLOB_DATA => "blob",
+            crate::v06::kind::VALUES_DATA => "values",
+            crate::v06::kind::SPATIAL_DATA => "spatial-index",
+            crate::v06::kind::VECTOR_DATA => "vector-index",
+            crate::v06::kind::CSR_DATA => "csr",
+            crate::v06::kind::TRIPLE_TERMS_DATA => "triple-terms",
             _ => "directory",
         };
         out.push(seg(
@@ -6753,7 +7235,7 @@ fn v06_slots(
     SectionSlot<crate::label_index::LabelIndex>,
     SectionSlot<crate::schema_section::SchemaMeta>,
 ) {
-    use crate::v06::{P_LABELS, P_PYRAMID, P_SCHEMA, P_TEXT};
+    use crate::v06::{P_LABELS, P_PYRAMID, P_SCHEMA, P_TEXT, P_TEXT2};
     let pyramid = if f.h.has(P_PYRAMID) {
         let a = f.clone();
         PyramidSlot::Lazy {
@@ -6763,7 +7245,7 @@ fn v06_slots(
     } else {
         PyramidSlot::Resident(None)
     };
-    let text_index = if f.h.has(P_TEXT) {
+    let text_index = if f.h.has(P_TEXT) || f.h.has(P_TEXT2) {
         let (a, b) = (f.clone(), f.clone());
         TextIndexSlot::Lazy {
             loader: Box::new(move || a.text_index()?.ok()),
@@ -6882,6 +7364,7 @@ fn resolve_label_hits(
 /// The engine behind [`Rete::text_search`] and [`SearchView::text_search`].
 fn text_search_in(
     ti: Option<&crate::text_index::TextIndex>,
+    src: Option<SubjectSource<'_>>,
     dict: &Dictionary,
     words: &[&str],
     prefix: Option<&str>,
@@ -6890,6 +7373,25 @@ fn text_search_in(
     let Some(ti) = ti else {
         return Vec::new();
     };
+    if ti.is_postings() {
+        // The postings index names literals: the subjects come from the
+        // object-leading permutation of the default graph.
+        let Some(src) = src else {
+            return Vec::new();
+        };
+        let ids = postings_subjects(ti, &src, words, prefix);
+        let page = if limit > 0 {
+            limit.min(ids.len())
+        } else {
+            ids.len()
+        };
+        dict.prefetch_subject_terms(&ids[..page]);
+        return ids
+            .into_iter()
+            .filter_map(|id| dict.subject_term(id))
+            .take(if limit > 0 { limit } else { usize::MAX })
+            .collect();
+    }
     // Each query word is tokenized exactly as at build time (so "Glucose"
     // matches the stored "glucose"); a word that splits into several tokens
     // requires all of them. AND across every required token + the prefix.
@@ -6935,6 +7437,143 @@ fn text_search_in(
     out
 }
 
+/// Where the named graphs' triples are read from, for a postings index that
+/// covers them.
+enum NamedSrc<'a> {
+    None,
+    Quad(&'a crate::quad::QuadNamed),
+    Graphs(&'a Rete),
+}
+
+/// What turns a postings index's literals into subjects: the default graph's
+/// object-leading permutation and, when the index covers them, the named
+/// graphs.
+struct SubjectSource<'a> {
+    index: &'a GraphIndex,
+    named: NamedSrc<'a>,
+}
+
+impl SubjectSource<'_> {
+    fn prefetch(&self, pats: &[crate::index::Pattern]) {
+        self.index.prefetch_probe_tiles(pats);
+    }
+
+    /// Append the subjects of `(p, o)` in every graph the source reads.
+    fn of_literal(&self, p: u32, o: u32, covers_named: bool, out: &mut Vec<u32>) {
+        let pat = (None, Some(p), Some(o));
+        out.extend(self.index.scan_iter(pat).map(|t| t.0));
+        if covers_named {
+            self.named_scan(pat, out);
+        }
+    }
+
+    /// Does subject `s` hold a literal of `set` in any graph the source reads?
+    fn holds(
+        &self,
+        s: u32,
+        covers_named: bool,
+        set: &std::collections::HashSet<(u32, u32)>,
+    ) -> bool {
+        let pat = (Some(s), None, None);
+        if self
+            .index
+            .scan_iter(pat)
+            .any(|(_, p, o)| set.contains(&(p, o)))
+        {
+            return true;
+        }
+        if !covers_named {
+            return false;
+        }
+        let mut found = Vec::new();
+        match &self.named {
+            NamedSrc::None => {}
+            NamedSrc::Quad(q) => {
+                if let Some(sc) = q.scan(pat) {
+                    return sc.into_iter().any(|(_, t)| set.contains(&(t.1, t.2)));
+                }
+            }
+            NamedSrc::Graphs(r) => {
+                for i in 0..r.named_graph_count() {
+                    if let Some((_, gi)) = r.named_graph_at(i) {
+                        found.extend(gi.scan_iter(pat).map(|(_, p, o)| (p, o)));
+                    }
+                }
+            }
+        }
+        found.iter().any(|po| set.contains(po))
+    }
+
+    fn named_scan(&self, pat: crate::index::Pattern, out: &mut Vec<u32>) {
+        match &self.named {
+            NamedSrc::None => {}
+            NamedSrc::Quad(q) => {
+                if let Some(sc) = q.scan(pat) {
+                    out.extend(sc.into_iter().map(|(_, t)| t.0));
+                }
+            }
+            NamedSrc::Graphs(r) => {
+                for i in 0..r.named_graph_count() {
+                    if let Some((_, gi)) = r.named_graph_at(i) {
+                        out.extend(gi.scan_iter(pat).map(|t| t.0));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The subjects, ascending, whose literals hold every word of `words` (and a
+/// word starting with `prefix`) in a postings index. The words may sit in
+/// different literals of one subject, as with the word index: the rarest word's
+/// literals give the candidate subjects through the object-leading permutation,
+/// and each other word is checked against the candidates' own literals.
+fn postings_subjects(
+    ti: &crate::text_index::TextIndex,
+    src: &SubjectSource<'_>,
+    words: &[&str],
+    prefix: Option<&str>,
+) -> Vec<u32> {
+    let fold = ti.scope().fold_accents;
+    let named = ti.scope().covers_named_graphs();
+    let mut reqs: Vec<Vec<crate::text_index2::LitHit>> = Vec::new();
+    if let Some(p) = prefix {
+        let p = crate::text_index2::analyze(p, fold)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| p.to_lowercase());
+        reqs.push(ti.lit_hits_prefix(&p, usize::MAX, None).unwrap_or_default());
+    }
+    for w in words {
+        for tok in crate::text_index2::analyze(w, fold) {
+            reqs.push(ti.lit_hits(&tok, None));
+        }
+    }
+    if reqs.is_empty() || reqs.iter().any(Vec::is_empty) {
+        return Vec::new();
+    }
+    reqs.sort_by_key(Vec::len);
+    let mut cands: Vec<u32> = Vec::new();
+    for chunk in reqs[0].chunks(256) {
+        let pats: Vec<crate::index::Pattern> =
+            chunk.iter().map(|h| (None, Some(h.p), Some(h.o))).collect();
+        src.prefetch(&pats);
+        for h in chunk {
+            src.of_literal(h.p, h.o, named, &mut cands);
+        }
+    }
+    cands.sort_unstable();
+    cands.dedup();
+    for req in &reqs[1..] {
+        if cands.is_empty() {
+            break;
+        }
+        let set: std::collections::HashSet<(u32, u32)> = req.iter().map(|h| (h.p, h.o)).collect();
+        cands.retain(|&s| src.holds(s, named, &set));
+    }
+    cands
+}
+
 /// A `.rete` opened for **search only**: the dictionary's chunk directories, and
 /// the TEXT_INDEX / pyramid deferred behind their lazy slots. Nothing else.
 ///
@@ -6963,6 +7602,11 @@ pub struct SearchView {
     pyramid: PyramidSlot,
     text_index: TextIndexSlot,
     labels: SectionSlot<crate::label_index::LabelIndex>,
+    /// The default graph's index, faulted only for a postings text index (its
+    /// literals' subjects come from it).
+    index: SectionSlot<GraphIndex>,
+    /// The named graphs, with the index.
+    named: SectionSlot<crate::quad::QuadNamed>,
 }
 
 impl SearchView {
@@ -6984,6 +7628,19 @@ impl SearchView {
     ) -> Result<Self, FileError> {
         let first_len = first_read.max(HEADER_LEN as u64).min(reader.len());
         let first: std::sync::Arc<[u8]> = std::sync::Arc::from(reader.read_at(0, first_len)?);
+        match crate::age::detect(&first) {
+            crate::age::Detect::Plain => {}
+            crate::age::Detect::Armored => return Err(crate::age::AgeError::Armored.into()),
+            // An age file: the engine reads its plaintext through an
+            // `AgeReader`, which keeps the ciphertext first read.
+            crate::age::Detect::Age => {
+                let ids = crate::age::installed_identities().unwrap_or_default();
+                let plain = crate::age::AgeReader::open_with_prefix(reader, first.to_vec(), &ids)?;
+                let plain: std::sync::Arc<dyn RangeReader + Send + Sync> =
+                    std::sync::Arc::new(plain);
+                return Self::open_ranged_with(plain, first_read);
+            }
+        }
         let reader = crate::reader::PrefixReader::new(reader, first.clone());
         if crate::v06::open::is_v06(&first) {
             let rc = reader.concurrency();
@@ -7011,12 +7668,32 @@ impl SearchView {
             } else {
                 SectionSlot::Resident(Some(make(&f)?))
             };
+            let index = if f.h.has(crate::v06::P_TEXT2) {
+                let a = f.clone();
+                SectionSlot::Lazy {
+                    loader: Box::new(move || a.index(rc).ok()),
+                    cell: std::sync::OnceLock::new(),
+                }
+            } else {
+                SectionSlot::Resident(None)
+            };
+            let named = if f.h.has(crate::v06::P_TEXT2) && f.h.has(crate::v06::P_QUAD) {
+                let a = f.clone();
+                SectionSlot::Lazy {
+                    loader: Box::new(move || a.quad(rc)?.ok()),
+                    cell: std::sync::OnceLock::new(),
+                }
+            } else {
+                SectionSlot::Resident(None)
+            };
             return Ok(Self {
                 header,
                 dict,
                 pyramid,
                 text_index,
                 labels,
+                index,
+                named,
             });
         }
         let head = reader.read_at(0, HEADER_LEN as u64)?;
@@ -7049,6 +7726,8 @@ impl SearchView {
             pyramid,
             text_index,
             labels,
+            index: SectionSlot::Resident(None),
+            named: SectionSlot::Resident(None),
         })
     }
 
@@ -7086,7 +7765,14 @@ impl SearchView {
         let Some(dict) = self.dict.get() else {
             return Vec::new();
         };
-        text_search_in(self.text_index.index(), dict, words, prefix, limit)
+        let src = self.index.get().map(|index| SubjectSource {
+            index,
+            named: match self.named.get() {
+                Some(q) => NamedSrc::Quad(q),
+                None => NamedSrc::None,
+            },
+        });
+        text_search_in(self.text_index.index(), src, dict, words, prefix, limit)
     }
 
     /// What that first search will cost — see
@@ -11425,6 +12111,7 @@ mod tests {
     /// Operational debugging harness for a REAL on-disk file (ignored; driven
     /// by env vars): step-by-step dump of a bound (p, o) POS routing.
     ///   RETE_DEBUG_FILE=<path.rete> RETE_DEBUG_P=<iri> RETE_DEBUG_O=<iri>
+    #[cfg(unix)]
     #[test]
     #[ignore = "operational tool, driven by RETE_DEBUG_* env vars"]
     fn debug_bound_po_routing() {
@@ -11434,10 +12121,38 @@ mod tests {
                 self.0.metadata().map(|m| m.len()).unwrap_or(0)
             }
             fn read_at(&self, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
-                use std::os::unix::fs::FileExt;
-                let mut buf = vec![0u8; len as usize];
-                self.0.read_exact_at(&mut buf, offset)?;
-                Ok(buf)
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    let mut buf = vec![0u8; len as usize];
+                    self.0.read_exact_at(&mut buf, offset)?;
+                    Ok(buf)
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::FileExt;
+                    let mut buf = vec![0u8; len as usize];
+                    let mut done = 0usize;
+                    while done < buf.len() {
+                        let n = self.0.seek_read(&mut buf[done..], offset + done as u64)?;
+                        if n == 0 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "eof",
+                            ));
+                        }
+                        done += n;
+                    }
+                    Ok(buf)
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    let _ = (offset, len);
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "unsupported platform",
+                    ))
+                }
             }
         }
         let path = std::env::var("RETE_DEBUG_FILE").expect("RETE_DEBUG_FILE");

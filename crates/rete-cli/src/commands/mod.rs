@@ -3,6 +3,8 @@
 //! here owns one command's logic, and `render` holds the result-formatting
 //! helpers shared across the query/export/communities commands.
 
+pub(crate) mod age;
+pub(crate) mod blob;
 pub(crate) mod build;
 pub(crate) mod build_folder;
 pub(crate) mod buildinfo;
@@ -11,6 +13,7 @@ pub(crate) mod card_jsonld;
 pub(crate) mod communities;
 pub(crate) mod compress;
 pub(crate) mod cost;
+pub(crate) mod edges;
 pub(crate) mod estimate;
 pub(crate) mod export;
 pub(crate) mod federate;
@@ -29,6 +32,7 @@ pub(crate) mod range_source;
 pub(crate) mod reach;
 pub(crate) mod reason;
 pub(crate) mod render;
+pub(crate) mod seal;
 pub(crate) mod serve;
 pub(crate) mod service_http;
 pub(crate) mod shacl;

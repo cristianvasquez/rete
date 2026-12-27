@@ -47,6 +47,7 @@ jobs:
       docs: ${{ steps.filter.outputs.docs }}
       scholar: ${{ steps.filter.outputs.scholar }}
       shell: ${{ steps.filter.outputs.shell }}
+      torture: ${{ steps.filter.outputs.torture }}
       browser_live: ${{ steps.filter.outputs.browser_live }}
       audit: ${{ steps.filter.outputs.audit }}
     steps:
@@ -101,6 +102,8 @@ jobs:
               - 'scripts/sync_versions.py'
               - 'scripts/github_release.py'
               - 'scripts/tests/test_github_release.py'
+              - 'scripts/check_dataset_catalog.py'
+              - 'scripts/tests/test_check_dataset_catalog.py'
               - 'clients/java/pom.xml'
               - 'clients/java/*/pom.xml'
               - 'clients/java/ffi/Cargo.toml'
@@ -122,6 +125,8 @@ jobs:
               - 'web/**'
               - 'tests/gate/**'
               - 'scripts/build_wasm.sh'
+              - 'scripts/build_jxl_rgba.sh'
+              - 'docs/vendor/**'
               - 'scripts/build_playground.py'
               - 'scripts/build_yasgui.py'
               - 'scripts/wasm_parity_triage.py'
@@ -133,6 +138,9 @@ jobs:
               - 'docs/rete_wasm_bg.wasm'
               - 'docs/rete_wasm_async.js'
               - 'docs/rete_wasm_async.wasm'
+              - 'docs/rete_wasm_threads.js'
+              - 'docs/rete_wasm_threads_bg.wasm'
+              - 'docs/rete_wasm_threads_worker.js'
               - 'docs/wasm-build.json'
               - 'docs/coi-serviceworker.js'
               - '.devcontainer/**'
@@ -164,6 +172,23 @@ jobs:
               - '**/*.sh'
               - 'tests/shellcheck/**'
               - '.github/workflows/ci.yml'
+            torture:
+              # The differential harness under tests/torture. It is its own
+              # Cargo project, outside the workspace, so nothing the `rust`
+              # filter starts compiles it: a rete-core API change (#644) left
+              # it unable to build for a whole release with every job green.
+              # Its inputs are the engine, the harness and its cases, and the
+              # three files the `playground` suite reads.
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'tests/torture/**'
+              - 'web/playground-src/catalog.js'
+              - 'web/preview/answers.json'
+              - 'docs/playground.html'
+              - '.devcontainer/**'
+              - '.github/workflows/ci.yml'
             browser_live:
               # Which PRs run the FULL browser gate, live-R2 checks included,
               # instead of `--local`. Every `requiresLiveR2` check in
@@ -188,6 +213,9 @@ jobs:
               - 'docs/playground.html'
               - 'docs/rete_wasm_async.js'
               - 'docs/rete_wasm_async.wasm'
+              - 'docs/rete_wasm_threads.js'
+              - 'docs/rete_wasm_threads_bg.wasm'
+              - 'docs/rete_wasm_threads_worker.js'
               - 'docs/coi-serviceworker.js'
               #   - the published-dataset contract: a lock change says the bytes
               #     on R2 that these checks read have changed.
@@ -210,6 +238,7 @@ jobs:
               # Only the audited packages' manifests: docs/ carries generated
               # JupyterLite package.json files that are no dependency set.
               - 'clients/js/package.json'
+              - 'clients/comunica/package.json'
               - 'clients/mcpb/package.json'
               - 'web/playground-src/cm6/package.json'
               - 'lockfile-audit.toml'
@@ -233,6 +262,7 @@ jobs:
       needs.changes.outputs.wasm == 'true' ||
       needs.changes.outputs.docs == 'true' ||
       needs.changes.outputs.scholar == 'true' ||
+      needs.changes.outputs.torture == 'true' ||
       needs.changes.outputs.audit == 'true'
     runs-on: ubuntu-latest
     outputs:
@@ -265,7 +295,7 @@ jobs:
     needs: [changes, image]
     if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v7
@@ -280,6 +310,25 @@ jobs:
             -e CARGO_TARGET_DIR=/work/target \
             -v "$PWD:/work" -w /work "${{ needs.image.outputs.tag }}" \
             sh -lc 'git config --global --add safe.directory /work && bash scripts/release_check.sh quality'
+
+  windows:
+    name: windows (CLI tests, native)
+    # Everything else here runs in the Linux dev image. This is the one place a
+    # native Windows build is exercised: the CLI's main-thread stack, SQLite's
+    # WAL and its shared-memory file, and replacing files that another process
+    # has open all behave differently there.
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - name: Rust toolchain
+        run: rustup toolchain install 1.92.0 --profile minimal && rustup default 1.92.0
+      - name: rete --version runs in a debug build
+        run: cargo run --locked -p rete-cli -- --version
+      - name: local, serve and manifest suites
+        run: cargo test --locked -p rete-cli --test local_cli --test serve_cli --test manifest_cli
 
   interop:
     name: Oxigraph interop
@@ -329,6 +378,17 @@ jobs:
             -e CARGO_TARGET_DIR=/work/target
             -v ${{ github.workspace }}:/work -w /work ${{ needs.image.outputs.tag }}
         run: bash tests/interop/range_ignoring_host.sh
+      # The third: the real `age`, both ways. A `.rete.age` must be an ordinary
+      # age v1 file: `age -d` gives the .rete back byte for byte, and rete reads
+      # what `age -r` and `age -p` wrote, by range, with the same answers.
+      - name: A real age, both ways
+        env:
+          RETE_DEV_RUN: >-
+            docker run --rm --user root
+            -e CARGO_HOME=/usr/local/cargo -e RUSTUP_HOME=/usr/local/rustup
+            -e CARGO_TARGET_DIR=/work/target
+            -v ${{ github.workspace }}:/work -w /work ${{ needs.image.outputs.tag }}
+        run: bash tests/interop/age.sh
 
   shellcheck:
     name: shellcheck
@@ -401,12 +461,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       # rete-bench is included: it and its Oxigraph 0.5 dependency check clean
-      # on 1.87 (verified 2026-09-29), so there is no reason to leave it out.
-      - name: Check the declared Rust 1.87 minimum
+      # on 1.87 (verified 2026-09-29) and 1.89 (CI), so there is no reason to leave it out.
+      - name: Check the declared Rust 1.89 minimum
         run: |
           docker run --rm --user root \
-            -e RUSTUP_TOOLCHAIN=1.87.0 -e CARGO_TARGET_DIR=/work/target-msrv \
-            -v "$PWD:/work" -w /work rust:1.87.0-bookworm \
+            -e RUSTUP_TOOLCHAIN=1.89.0 -e CARGO_TARGET_DIR=/work/target-msrv \
+            -v "$PWD:/work" -w /work rust:1.89.0-bookworm \
             sh -c 'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends pkg-config libzstd-dev && cargo check --locked --workspace'
 
   security:
@@ -472,6 +532,18 @@ jobs:
             -e CARGO_TARGET_DIR=/work/target -e GITHUB_SHA="$GITHUB_SHA" \
             -v "$PWD:/work" -w /work "${{ needs.image.outputs.tag }}" \
             sh -lc 'git config --global --add safe.directory /work && bash scripts/build_wasm.sh'
+      - name: The playground's JPEG XL decoder matches its source
+        # docs/vendor/rete-jxl-rgba-*: built from web/jxl-rgba by
+        # build_jxl_rgba.sh, which is reproducible (no dates, no host paths),
+        # so the vendored files are checked byte for byte like the engine's.
+        run: |
+          docker run --rm --user root \
+            -e CARGO_HOME=/usr/local/cargo -e RUSTUP_HOME=/usr/local/rustup \
+            -e CARGO_TARGET_DIR=/work/target \
+            -v "$PWD:/work" -w /work "${{ needs.image.outputs.tag }}" \
+            bash scripts/build_jxl_rgba.sh
+          git diff --stat --exit-code -- docs/vendor/
+          test -z "$(git status --porcelain -- docs/vendor/)"
       - name: Verify provenance and generated browser files
         run: |
           test "$(python3 -c 'import json; print(json.load(open("docs/wasm-build.json"))["gitCommit"])')" = "$GITHUB_SHA"
@@ -479,7 +551,7 @@ jobs:
           # diff on them was a silent no-op) and docs/rete_wasm.js/_bg.wasm
           # never existed. docs/engine is refreshed by build_wasm.sh now, so
           # the ESM copy the standalone docs pages import is guarded too.
-          GUARDED=(docs/playground.html docs/yasgui.html docs/engine docs/rete_wasm_async.js docs/rete_wasm_async.wasm)
+          GUARDED=(docs/playground.html docs/yasgui.html docs/engine docs/rete_wasm_async.js docs/rete_wasm_async.wasm docs/rete_wasm_threads.js docs/rete_wasm_threads_bg.wasm docs/rete_wasm_threads_worker.js)
           if git diff --quiet -- "${GUARDED[@]}"; then
             echo "browser artifacts: byte-identical to this commit."
             exit 0
@@ -510,6 +582,9 @@ jobs:
             docs/rete_wasm_bg.wasm
             docs/rete_wasm_async.js
             docs/rete_wasm_async.wasm
+            docs/rete_wasm_threads.js
+            docs/rete_wasm_threads_bg.wasm
+            docs/rete_wasm_threads_worker.js
             docs/wasm-build.json
           if-no-files-found: error
           retention-days: 1
@@ -519,7 +594,9 @@ jobs:
     needs: [changes, image]
     if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # 0x09 brought the instrumented tests to ~38 min; with the two compiles a
+    # run takes 43-46 min, so 45 cancelled it on a slow runner (#643).
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v7
@@ -694,6 +771,49 @@ jobs:
         if: always()
         run: cat conformance.json 2>/dev/null || echo "no score produced"
 
+  torture:
+    name: torture
+    # tests/torture cross-checks rete against Oxigraph over a matrix of file
+    # layouts (0x08 and 0x09, 6, 3 and 2 permutations, typed values, FSST,
+    # in-RAM and external builds, resident and lazy readers). It used to be
+    # run by hand only, and no workflow even compiled it, so it stopped
+    # building after #644 and nobody saw until the 0.9.1 release. This job
+    # builds it and runs every suite in standard mode, the mode
+    # docs/release.md asks for before a tag. Once built that is about a
+    # minute and a half; the two release builds are the cost.
+    #
+    # --locked: the harness has its own tracked Cargo.lock. Without it every
+    # run would resolve Oxigraph's dependencies afresh and could change its
+    # verdict with no rete commit. A release moves rete-core's version in that
+    # lockfile like in the others, and this job fails when it was left behind.
+    #
+    # RETE_BIN turns on the harness's subprocess checks of the `rete` binary;
+    # without it they are skipped with a note, which reads as green.
+    needs: [changes, image]
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      needs.changes.outputs.torture == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: ${{ env.RETE_DEV_ARTIFACT }}
+          path: /tmp
+      - run: docker load --input /tmp/rete-dev.tar
+      - name: Every torture suite, standard mode, against Oxigraph
+        run: |
+          docker run --rm --user root \
+            -e CARGO_HOME=/usr/local/cargo -e RUSTUP_HOME=/usr/local/rustup \
+            -e CARGO_TARGET_DIR=/work/target \
+            -e RETE_BIN=/work/target/release/rete \
+            -v "$PWD:/work" -w /work "${{ needs.image.outputs.tag }}" \
+            sh -lc 'set -eu
+              git config --global --add safe.directory /work
+              cargo build --release --locked -p rete-cli
+              cargo run --release --locked --manifest-path tests/torture/Cargo.toml -- --mode standard'
+
   preview:
     name: playground preview artifact
     if: >-
@@ -726,7 +846,7 @@ jobs:
             -e GITHUB_SHA="$HEAD_SHA" -e RETE_SOURCE_REVISION="$HEAD_SHA" \
             -e RETE_BUILD_STAMP="$BUILD_STAMP" \
             -v "$PWD:/work" -w /work "${{ needs.image.outputs.tag }}" \
-            sh -lc 'set -eu; git config --global --add safe.directory /work; bash scripts/build_wasm.sh; rm -rf target/playground-preview; install -d target/playground-preview; install -m 0644 docs/playground.html docs/rete_wasm_async.js docs/rete_wasm_async.wasm docs/coi-serviceworker.js docs/wasm-build.json target/playground-preview/'
+            sh -lc 'set -eu; git config --global --add safe.directory /work; bash scripts/build_wasm.sh; rm -rf target/playground-preview; install -d target/playground-preview; install -m 0644 docs/playground.html docs/rete_wasm_async.js docs/rete_wasm_async.wasm docs/rete_wasm_threads.js docs/rete_wasm_threads_bg.wasm docs/rete_wasm_threads_worker.js docs/coi-serviceworker.js docs/wasm-build.json target/playground-preview/; install -d target/playground-preview/vendor/rete-jxl-rgba-0.1.0; install -m 0644 docs/vendor/rete-jxl-rgba-0.1.0/* target/playground-preview/vendor/rete-jxl-rgba-0.1.0/'
       - name: Upload only the static preview allowlist
         uses: actions/upload-artifact@v7
         with:

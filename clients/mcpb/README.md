@@ -46,6 +46,7 @@ No `node_modules` in the archive, no native modules, nothing to install.
 | `dataset_card` | The file's embedded self-description, and its `capabilities`: schema, name search, full-text search (2 small reads, any size) |
 | `dataset_schema` | Classes and relations with counts, from the baked pyramid — or, in a file built without one, the lists its card carries |
 | `example_queries` | Runnable SPARQL the dataset ships with |
+| `gql_query` | A GQL read query (`MATCH … RETURN …`), translated to SPARQL on the query worker and answered like `sparql_query`; the answer carries the `sparql`. Labels, edge labels and properties are looked up in the graph by local name ([GQL](../../docs/gql.md)) |
 | `sparql_query` | SELECT / ASK / CONSTRUCT / DESCRIBE, `reason=true` for OWL 2 QL, `union_default_graph=true` to match every named graph from a pattern outside `GRAPH`; waits up to 40 s, then answers with a `job_id` while the query keeps running. A FILTER type error (CONTAINS on an IRI, …) comes back as `warnings` plus a plain-language line |
 | `start_query` | The same, without waiting: a `job_id` at once. Both take `partition_by`, which runs a long extraction in resumable chunks |
 | `query_status` | Waits up to 45 s for a job; state, reads, bytes, elapsed; the first rows once done. No `job_id`: every job held |
@@ -54,8 +55,8 @@ No `node_modules` in the archive, no native modules, nothing to install.
 | `find_entities` | Label-prefix + full-text search → entity IRIs; a graph with neither index answers at once, saying so and how to find the entity by SPARQL |
 | `describe_entity` | Every statement about one IRI, both directions |
 | `validate_shacl` | SHACL Core report; only the shapes' targets are read |
-| `build_rete` | RDF text (Turtle, TriG, N-Triples, N-Quads) → a new `.rete` in a granted folder, offline; `quoted_triple_syntax: "rdf12"` reads RDF 1.2 Turtle/TriG (default `rdf-star`, as `rete build`) |
-| `load_rdf` | RDF shared in the chat → a graph held in memory, `chat:<name>`, no folder needed; `append` adds a part, `path` reads a file in a granted folder (also a binary `.jelly` file), `save_as` keeps it as a `.rete` |
+| `build_rete` | RDF text (Turtle, TriG, N-Triples, N-Quads) → a new `.rete` in a granted folder, offline; Turtle/TriG is read as RDF 1.2 by default, as `rete build` does; `quoted_triple_syntax: "rdf-star"` reads `<< s p o >>` as a quoted triple; `blobs` (`true` or a size in bytes) stores base64 files raw in a blob section, as `rete build --blobs` |
+| `load_rdf` | RDF shared in the chat → a graph held in memory, `chat:<name>`, no folder needed; `append` adds a part, `path` reads a file in a granted folder (also a binary `.jelly` file), `save_as` keeps it as a `.rete`; `blobs` as for `build_rete`, kept for the parts appended after it |
 
 Every `dataset` argument accepts a local file name or path, a catalogue key,
 an `https://` URL to any published `.rete`, `chat:<name>`, or the sandbox
@@ -370,6 +371,27 @@ At install time you pick the **Graph folders** to expose. Leaving it empty is
 fine — the published catalogue still works, and the extension can read nothing
 on disk.
 
+### Sealed values and encrypted files
+
+Three optional settings, next to the graph folders, open what is locked:
+
+| Setting | What | Opens |
+| --- | --- | --- |
+| Seal key file | a file of seal keys, one per line (64 hex characters; `rete keygen --seal` writes one) | the sealed values of graphs built with `--seal-key` |
+| Age identity file | an age identity file (`rete keygen --age`) | `.rete.age` files |
+| Passphrase | the passphrase of a `.rete.age` made with one | the same |
+
+Every graph the extension opens, on the server and in each query worker, is opened with them. A
+`.rete.age` in a granted folder is listed and queried by its name like any other file, read by
+range; one at an https URL works too. Without a key a sealed value is a `rete:sealed` term and an
+encrypted file is refused with the reason (no identity, a wrong one, a failed MAC).
+
+Claude Desktop hands the settings to the server as environment variables (`RETE_SEAL_KEY_FILE`,
+`RETE_AGE_IDENTITY_FILE`, `RETE_AGE_PASSPHRASE`), not on its command line; by hand a variable may
+name several files, separated like `RETE_GRAPH_DIRS`. The keys appear in no tool answer and no log:
+the start-up line counts them and a bad setting is named by file and line, never by content, and
+any message is scrubbed of them before it leaves the extension.
+
 ## Build it yourself
 
 Needs Docker only (no host node):
@@ -380,7 +402,7 @@ Needs Docker only (no host node):
 ```
 
 CI runs the same suites (`test/smoke.test.mjs`, `test/jobs.test.mjs`,
-`test/chat.test.mjs`, `test/partition.test.mjs`) on every
+`test/chat.test.mjs`, `test/partition.test.mjs`, `test/encryption.test.mjs`) on every
 pull request that touches the extension, the JS client or the engine
 (`.github/workflows/mcpb-test.yml`), on Node 22 and on the Node 18 floor, and
 validates the manifest; the release job runs them again before packing.

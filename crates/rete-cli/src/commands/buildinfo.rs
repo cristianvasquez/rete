@@ -314,6 +314,11 @@ pub(crate) struct InputRecord {
     /// BLAKE3 (hex) of exactly those bytes, hashed as they streamed in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blake3: Option<String>,
+    /// Sealed builds write this instead of `blake3`: keyed BLAKE3 (hex) of the same
+    /// bytes, under a key derived from the seal key, so a guessed input cannot be
+    /// confirmed against the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blake3_keyed: Option<String>,
 }
 
 /// A small file the build read whole (`--card-file`): its name and digest.
@@ -353,6 +358,11 @@ pub(crate) struct Counts {
     /// none; a `--strict` build that finished had none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalid_iris: Option<InvalidIris>,
+    /// Inputs read as RDF 1.2 under the default `--quoted-triple-syntax` that used
+    /// `<< s p o >>` and carried no version directive: each got a stderr
+    /// warning that it may have been written for RDF-star. Absent when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reifier_notices: Option<u64>,
 }
 
 /// The `--strict` audit's tally (`rete_core::IriReport`).
@@ -383,15 +393,17 @@ pub(crate) struct RunRecord {
     pub cpus: Option<u64>,
 }
 
-/// One phase's wall time — and, for the phases measured on their own (the
-/// card's derivation and its starter queries), that phase's peak RSS.
+/// One phase's wall time and peak RSS (the card's derivation and its
+/// starter queries measure theirs on their own; the others are sampled).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PhaseTime {
     pub phase: String,
     pub ms: u64,
-    /// The peak resident set size **during this phase alone** (`VmHWM`, reset
-    /// when the phase began). Only on the phases measured that way; the run's
-    /// own `peak_rss_bytes` is the peak over every phase. Absent before 0.4.1.
+    /// The peak resident set size **during this phase alone**: the highest
+    /// sample of `VmRSS` (20 ms apart) while it ran, or `VmHWM` when that rose.
+    /// The run's
+    /// own `peak_rss_bytes` is the peak over every phase. Only the card phases
+    /// before 0.8; absent where there is no `/proc`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_rss_bytes: Option<u64>,
 }
@@ -409,6 +421,14 @@ pub(crate) struct SpillRecord {
     /// The spill directory's size at its fullest, sampled at phase boundaries
     /// and after each sort's runs are written — a lower bound on the peak.
     pub scratch_peak_bytes: u64,
+}
+
+/// One key slot of a sealed build, as the record names it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SealSlotInfo {
+    pub slot: u8,
+    /// Key id: 16 hex characters.
+    pub kid: String,
 }
 
 /// The flags in force for this build. `command` names the CLI path taken.
@@ -435,6 +455,37 @@ pub(crate) struct BuildParams {
     /// `--no-schema`: the SCHEMA section (kind 9) was left out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_schema: bool,
+    /// `--blobs[=MIN]`: the threshold, in decoded bytes, from which an
+    /// `xsd:base64Binary` object went into the blob section. Absent: the build
+    /// wrote no blob section via `--blobs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blobs: Option<u64>,
+    /// `--seal-key`: the key slots the build sealed under, slot and key id, never a
+    /// key. Absent: nothing was sealed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seal: Vec<SealSlotInfo>,
+    /// `--spatial-index`: a spatial WKB + Hilbert R-tree section was written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spatial_index: bool,
+    /// `--vector-index`: a quantized IVF vector ANN section was written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vector_index: bool,
+    /// `--vector-quant`: `sq8` or `f32`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_quant: Option<String>,
+    /// `--vector-metric`: `cosine`, `l2`, or `dot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_metric: Option<String>,
+    /// `--vector-predicate`: explicit vector predicate IRIs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vector_predicates: Vec<String>,
+    /// `--blobs-dir <DIR>`: external `ns#file` binary attachments were enabled
+    /// (the directory path itself is omitted so records do not name host paths).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blobs_dir: bool,
+    /// `--csr[=out|both]`: on-disk paged CSR adjacency section mode (`"out"` or `"both"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csr: Option<String>,
     /// `--text-index-graphs`: `all` when the named graphs' literals are indexed
     /// too; absent for the default graph only (the pre-0.4.0 scope).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -445,6 +496,15 @@ pub(crate) struct BuildParams {
     /// `--text-index-exclude`: predicates whose literals are left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_index_exclude: Vec<String>,
+    /// `--text-index-positions`: word positions are stored in the text index.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_index_positions: bool,
+    /// `--text-index-fold-accents`: accents are folded in the text index.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_index_fold_accents: bool,
+    /// `--text-index-legacy`: the word index of 0.4.0 to 0.7 was written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_index_legacy: bool,
     /// `--materialize`: OWL RL/RDFS entailments were baked into the file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub materialize: bool,
@@ -543,9 +603,15 @@ impl BuildParams {
         self.text_index_graphs = None;
         self.text_index_include.clear();
         self.text_index_exclude.clear();
+        self.text_index_positions = false;
+        self.text_index_fold_accents = false;
+        self.text_index_legacy = false;
         let Some(scope) = scope else {
             return;
         };
+        self.text_index_positions = scope.positions;
+        self.text_index_fold_accents = scope.fold_accents;
+        self.text_index_legacy = !scope.is_postings();
         if scope.graphs == TextIndexGraphs::All {
             self.text_index_graphs = Some("all".to_string());
         }
@@ -675,6 +741,7 @@ pub(crate) fn builder_version() -> String {
 pub(crate) fn codec_name(codec: u8) -> &'static str {
     match codec {
         rete_core::CODEC_ZSTD => "zstd",
+        rete_core::CODEC_FSST_ZSTD => "fsst",
         rete_core::CODEC_NONE => "none",
         _ => "unknown",
     }
@@ -771,6 +838,11 @@ pub(crate) struct InputTap {
     pub bytes: std::rc::Rc<std::cell::Cell<u64>>,
     pub hasher: std::rc::Rc<std::cell::RefCell<blake3::Hasher>>,
     pub gzip: std::rc::Rc<std::cell::Cell<bool>>,
+    /// The digest of an input a resumed build did not read again (its first
+    /// run's, from the checkpoint).
+    pub fixed: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    /// The hasher is keyed (a sealed build): the digest goes in `blake3_keyed`.
+    pub keyed: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl InputTap {
@@ -781,16 +853,25 @@ impl InputTap {
             bytes: Default::default(),
             hasher: Default::default(),
             gzip: Default::default(),
+            fixed: Default::default(),
+            keyed: Default::default(),
         }
     }
 
     fn record(&self) -> InputRecord {
+        let digest = self
+            .fixed
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| self.hasher.borrow().finalize().to_hex().to_string());
+        let keyed = self.keyed.get();
         InputRecord {
             name: self.name.clone(),
             format: self.format.into(),
             compression: self.gzip.get().then(|| "gzip".into()),
             bytes: Some(self.bytes.get()),
-            blake3: Some(self.hasher.borrow().finalize().to_hex().to_string()),
+            blake3: (!keyed).then(|| digest.clone()),
+            blake3_keyed: keyed.then_some(digest),
         }
     }
 }
@@ -888,9 +969,18 @@ fn current_rss_bytes() -> Option<u64> {
 
 impl Recorder {
     /// Start timing now. `inputs` pairs each input path with its format.
+    /// A sealed build: hash the inputs with the keyed BLAKE3 of the seal key, so
+    /// no unkeyed digest of an input is written. Call before any byte is read.
+    pub(crate) fn key_inputs(&self, key: &rete_core::seal::SealKey) {
+        for t in &self.taps {
+            *t.hasher.borrow_mut() = blake3::Hasher::new_keyed(&key.input_digest_key());
+            t.keyed.set(true);
+        }
+    }
+
     pub(crate) fn start(inputs: &[(&str, &'static str)]) -> Self {
         Recorder {
-            collector: rete_core::build_trace::Collector::start(),
+            collector: rete_core::build_trace::Collector::start_sampling_rss(),
             started: std::time::Instant::now(),
             started_at: timestamp(),
             reproducible: reproducible(),
@@ -926,7 +1016,8 @@ impl Recorder {
         self.begin_measured();
     }
 
-    /// The peak RSS recorded for `phase`, if it was measured on its own.
+    /// The peak RSS of `phase`: the one measured on its own, else the one the
+    /// build trace sampled while the phase ran.
     fn phase_peak(&self, phase: rete_core::build_trace::Phase) -> Option<u64> {
         self.phase_peaks
             .borrow()
@@ -934,6 +1025,14 @@ impl Recorder {
             .filter(|(p, _)| *p == phase)
             .map(|&(_, b)| b)
             .max()
+            .or_else(|| {
+                self.collector
+                    .snapshot()
+                    .peaks
+                    .iter()
+                    .find(|(p, _)| *p == phase)
+                    .map(|&(_, b)| b)
+            })
     }
 
     /// Stamp the parts of `info` known when the build starts: `started_at`,
@@ -1133,8 +1232,9 @@ impl BuildInfo {
                 .map(|p| PhaseTime {
                     phase: p.as_str().into(),
                     ms: MAX,
-                    // Only a phase already measured on its own has a peak.
-                    peak_rss_bytes: rec.phase_peak(*p).map(|_| MAX),
+                    // Every phase has one where the collector samples it.
+                    peak_rss_bytes: (rec.collector.samples_rss() || rec.phase_peak(*p).is_some())
+                        .then_some(MAX),
                 })
                 .collect(),
             peak_rss_bytes: Some(MAX),
@@ -1239,6 +1339,7 @@ pub(crate) fn counts(
             repairable: iri.repairable(),
             unrepairable: iri.unrepairable(),
         }),
+        reifier_notices: Some(super::build::reifier_notices()).filter(|&n| n > 0),
     }
 }
 
@@ -1260,6 +1361,7 @@ pub(crate) fn patch_build_info(path: &std::path::Path, info: &[u8]) -> anyhow::R
         }
         return Ok(());
     }
+    super::range_source::refuse_encrypted_in_place(path)?;
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1636,6 +1738,9 @@ fn measure_one<R: RangeReader + Send + Sync + 'static>(
         }
         match open {
             Ok(rete) => {
+                if let Some(cache_bytes) = mem.map(|m| m.cache_bytes).filter(|&b| b > 0) {
+                    rete.set_memory_budget(Some(cache_bytes));
+                }
                 match eval_query(&rete, &q.sparql) {
                     // A lazy open turns a failed range read into an empty tile
                     // and a flag, so the result of a run whose reads failed — a
@@ -1714,16 +1819,21 @@ fn measure_one<R: RangeReader + Send + Sync + 'static>(
 /// that passes it is stopped and recorded as over budget
 /// ([`rete_core::guard`]). A query is stopped at its next row, so the process
 /// can pass the ceiling by what one buffer's growth allocates: it stays within
-/// the budget plus 128 MiB (measured). The caches of each lazy open are
-/// left as they are (half the machine's free RAM, which the ceiling bounds
-/// first), so a run's `bytes` and `requests` are what an unbudgeted run's are.
-/// Without a budget the measurement is as it always was: no ceiling.
+/// the budget plus 128 MiB (measured). Each lazy open's dictionary and tile
+/// caches are also capped to `cache_bytes` (`Rete::set_memory_budget`), so on
+/// every platform — including macOS and Windows where `/proc` is absent — the
+/// reader caches stay within the command's budget instead of defaulting to half
+/// of machine RAM. Without a budget the measurement is as it always was: no
+/// ceiling and the default reader cache budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MeasureMem {
     /// The command's budget, in bytes.
     pub budget: u64,
     /// The resident-set-size ceiling a query runs under.
     pub ceiling: u64,
+    /// The cache budget (`Rete::set_memory_budget`) for each query's lazy open,
+    /// in bytes (`0` = leave the default query budget untouched).
+    pub cache_bytes: u64,
 }
 
 impl MeasureMem {
@@ -1741,6 +1851,14 @@ impl MeasureMem {
             rete_core::guard::current_rss_bytes().unwrap_or(0),
             memory_limit_bytes(),
         )
+    }
+
+    /// Override the reader cache budget (`Rete::set_memory_budget`) applied to
+    /// each lazy open (e.g. after subtracting resident `0x05` `SpillImage`
+    /// directories during `card_from_image`).
+    pub(crate) fn with_cache_bytes(mut self, cache_bytes: u64) -> Self {
+        self.cache_bytes = cache_bytes;
+        self
     }
 
     /// What a query may grow the process by when the process already holds the
@@ -1777,7 +1895,12 @@ impl MeasureMem {
                 .unwrap_or(0);
             own.max(cap)
         };
-        MeasureMem { budget, ceiling }
+        let cache_bytes = budget.max(64 << 20);
+        MeasureMem {
+            budget,
+            ceiling,
+            cache_bytes,
+        }
     }
 }
 
@@ -2271,6 +2394,15 @@ fn command_line(p: &BuildParams) -> String {
     for iri in &p.text_index_exclude {
         f.push(format!("--text-index-exclude {iri}"));
     }
+    if p.text_index_positions {
+        f.push("--text-index-positions".into());
+    }
+    if p.text_index_fold_accents {
+        f.push("--text-index-fold-accents".into());
+    }
+    if p.text_index_legacy {
+        f.push("--text-index-legacy".into());
+    }
     if p.materialize {
         f.push("--materialize".into());
     }
@@ -2416,6 +2548,9 @@ pub(crate) fn format_build_info(info: &BuildInfo) -> String {
         if let Some(h) = &i.blake3 {
             let _ = write!(line, ", blake3 {}…", short_hash(h));
         }
+        if let Some(h) = &i.blake3_keyed {
+            let _ = write!(line, ", keyed blake3 {}…", short_hash(h));
+        }
         let label = if n == 0 { "inputs" } else { "" };
         let sep = if n == 0 { ":" } else { " " };
         let _ = writeln!(out, "{I}{label:<12}{sep} {line}");
@@ -2448,6 +2583,14 @@ pub(crate) fn format_build_info(info: &BuildInfo) -> String {
             thousands(c.named_graphs),
             thousands(c.terms)
         );
+        if let Some(n) = c.reifier_notices {
+            let _ = writeln!(
+                out,
+                "{I}{:<12}: {} input(s) had `<< s p o >>` read as an RDF 1.2 reifier with no                  VERSION directive; `--quoted-triple-syntax rdf-star` reads a quoted triple",
+                "quoted trip.",
+                thousands(n)
+            );
+        }
         if let Some(b) = &c.invalid_iris {
             let _ = writeln!(
                 out,
@@ -2711,6 +2854,7 @@ mod tests {
         let mem = MeasureMem {
             budget: 0,
             ceiling: rss + (2 << 20),
+            cache_bytes: 0,
         };
         let held = measure_starter(ImageReader(image.clone()), &q, Some(mem));
         assert!(held.over_budget, "{:?}", held.error);
@@ -2873,6 +3017,7 @@ mod tests {
                 repairable: u64::MAX,
                 unrepairable: u64::MAX,
             }),
+            reifier_notices: Some(u64::MAX),
         });
         info.params.codec = Some("zstd".into());
         let reserve = info.reserve_bytes(Pending::Write, &rec);

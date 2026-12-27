@@ -15,7 +15,7 @@ file format, identical results everywhere.
 ## Install
 
 ```r
-# Needs Rust >= 1.87 on PATH (https://rustup.rs) to compile the engine:
+# Needs Rust >= 1.89 on PATH (https://rustup.rs) to compile the engine:
 install.packages("remotes")
 remotes::install_github("caviri/rete", subdir = "clients/r", build = FALSE)
 ```
@@ -43,6 +43,15 @@ rete_examples(g)       # starter queries the file carries — run any as-is
 rete_schema(g)         # class + predicate profile
 ```
 
+Run one query over several files and merge the answers (no joins across
+sources; see the [federation docs](https://caviri.github.io/rete/docs/federation.html)):
+
+```r
+fed <- rete_federate(list("cites-2021.rete", "cites-2024.rete"), query)
+fed$result    # merged data.frame
+fed$sources   # per source: name, pruned, contributed
+```
+
 Build a `.rete` from RDF text, query it in place, or write it out:
 
 ```r
@@ -52,10 +61,16 @@ rete_query(rete_open(img), "SELECT ?o WHERE { <urn:a> <urn:knows> ?o }")
 writeBin(img, "demo.rete")
 ```
 
-RDF 1.2 Turtle/TriG (`<<( s p o )>>` triple terms, `<< … >>` reifiers,
-`{| … |}` annotations) is read with
-`rete_build(ttl, "ttl", quoted_triple_syntax = "rdf12")`; the default,
-`"rdf-star"`, reads `<< s p o >>` as a quoted triple, as before.
+Encryption: `rete_build(text, seal_key = key)` seals every `xsd:base64Binary` value and
+`rete_open(src, keys = key)` reads it back; `rete_open("data.rete.age", identity = ...)` or
+`passphrase = ...` opens an age-encrypted file, by range. See
+[Sealed values](https://caviri.github.io/rete/docs/sealed.html) and
+[Encrypted files](https://caviri.github.io/rete/docs/encrypted-files.html).
+
+Turtle/TriG is read as RDF 1.2 (`<<( s p o )>>` triple terms, `<< … >>`
+reifiers, `{| … |}` annotations). For a file written for RDF-star, where
+`<< s p o >>` is a quoted triple (what releases before 0.8 assumed), pass
+`rete_build(ttl, "ttl", quoted_triple_syntax = "rdf-star")`.
 `rete_card(g)$signals$quoted_triples` says whether a file holds quoted triples.
 
 ## Documentation

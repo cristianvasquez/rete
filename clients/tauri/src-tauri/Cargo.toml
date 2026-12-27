@@ -7,12 +7,12 @@
 
 [package]
 name = "rete-file-explorer"
-version = "0.7.11"
+version = "0.9.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/caviri/rete"
 description = "Browse a .rete graph file like an archive — folders, files, and extract."
-rust-version = "1.87"
+rust-version = "1.89"
 publish = false
 
 [[bin]]
@@ -42,7 +42,3 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
-
-# The fix of chained arithmetic (`a - b + c`); see the root Cargo.toml.
-[patch.crates-io]
-spargebra = { path = "../../../vendor/spargebra" }

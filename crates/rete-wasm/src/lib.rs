@@ -13,6 +13,13 @@ use rete_core::{
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
+mod edges;
+mod edit;
+mod federate;
+mod limits;
+pub use edges::{CsrArrays, EdgeArrays, EdgeStream, QueryColumns};
+pub use federate::FederationSet;
+
 /// Version of Rete-owned JSON object envelopes exposed by the browser API.
 pub const JSON_SCHEMA_VERSION: u8 = 1;
 
@@ -91,6 +98,8 @@ pub fn build(text: &str, format: &str) -> Result<Vec<u8>, JsValue> {
         ("string", text.as_bytes()),
         &stats,
         read,
+        None,
+        None,
     )
 }
 
@@ -99,7 +108,9 @@ pub fn build(text: &str, format: &str) -> Result<Vec<u8>, JsValue> {
 /// [`rete_core::build_record::finish_in_ram`]), with the build record beside
 /// the card: engine, options, the input (name, length, BLAKE3), counts, and
 /// `front_end: "wasm"`. The browser's clock is the only one there is, so the
-/// timestamp comes from it.
+/// timestamp comes from it. `blobs` is the blob section's threshold, when the
+/// build wrote one.
+#[allow(clippy::too_many_arguments)]
 fn finish_build(
     bytes: Vec<u8>,
     command: &str,
@@ -107,6 +118,8 @@ fn finish_build(
     input: (&str, &[u8]),
     stats: &rete_core::ingest::BuildStats,
     read: u64,
+    blobs: Option<usize>,
+    seal: Option<&rete_core::seal::SealPlan>,
 ) -> Result<Vec<u8>, JsValue> {
     use rete_core::build_record as br;
     let built_at = js_sys::Date::new_0()
@@ -123,9 +136,14 @@ fn finish_build(
                 command: command.into(),
                 format: Some(format.into()),
                 pyramid_algo: Some("louvain".into()),
+                blobs: blobs.map(|n| n as u64),
+                seal: seal.map(|p| p.slots()).unwrap_or_default(),
                 ..Default::default()
             },
-            inputs: vec![br::Input::from_bytes(input.0, format, input.1)],
+            inputs: vec![match seal.and_then(|p| p.first_key()) {
+                Some(k) => br::Input::from_bytes_sealed(input.0, format, input.1, k),
+                None => br::Input::from_bytes(input.0, format, input.1),
+            }],
             statements_read: Some(read),
         },
         Some(stats),
@@ -167,29 +185,47 @@ pub fn build_with_card(text: &str, format: &str, card_json: &str) -> Result<Vec<
         format,
         card_json,
         rete_core::ingest::QuotedTripleSurface::default(),
+        None,
+        None,
     )
 }
 
 /// [`build_with_card`], reading Turtle/TriG `<< … >>` in the named surface —
 /// the browser half of `rete build --quoted-triple-syntax`, same two values:
 ///
-/// - `"rdf-star"` (or `""`): `<< s p o >>` is a quoted triple. Byte-identical
-///   to [`build_with_card`].
-/// - `"rdf12"`: the **RDF 1.2** reader. `<<( s p o )>>` is a triple term,
-///   `<< s p o >>` a reifier (a blank node `rdf:reifies` the triple term),
-///   `{| … |}` an annotation, `"…"@lang--dir` a directional literal.
+/// - `"rdf12"` (or `""`, the default): the **RDF 1.2** reader. `<<( s p o )>>`
+///   is a triple term, `<< s p o >>` a reifier (a blank node `rdf:reifies` the
+///   triple term), `{| … |}` an annotation, `"…"@lang--dir` a directional
+///   literal. Byte-identical to [`build_with_card`].
+/// - `"rdf-star"`: `<< s p o >>` is a quoted triple, as every release before
+///   0.8 read it by default.
 ///
 /// The same Turtle file is two different graphs under the two values, and
-/// nothing in the bytes says which was meant, so the caller chooses. N-Triples
-/// and N-Quads ignore the choice (their reader takes both spellings). Anything
-/// else is refused by name.
+/// nothing in the bytes says which was meant, so the caller can choose (see
+/// [`reifier_notice`] for telling a caller who did not). N-Triples and N-Quads
+/// ignore the choice (their reader takes both spellings). Anything else is
+/// refused by name.
+///
+/// `blobs`, optional, is `rete build --blobs[=MIN]`: `true` (16 KiB) or a whole
+/// number of bytes; left out, `null` or `false` writes no blob section.
+///
+/// `seal_key`, optional, is `rete build --seal-key`: the key as 64 hex characters.
+/// Every canonical `xsd:base64Binary` literal is then sealed (see `rete_core::seal`);
+/// one that cannot be sealed fails the build by name. It may instead be the JSON
+/// text of a plan, `{"keys": {"0": hex, "1": hex}, "predicates": {iri: slot},
+/// "base64": slot | null}` (`rete_core::seal::SealPlan::from_spec`): the literal
+/// objects of those predicates are sealed under their slot's key.
 #[wasm_bindgen]
 pub fn build_with_card_syntax(
     text: &str,
     format: &str,
     card_json: &str,
     quoted_triple_syntax: &str,
+    blobs: JsValue,
+    seal_key: Option<String>,
 ) -> Result<Vec<u8>, JsValue> {
+    let blobs = blobs_arg(&blobs)?;
+    let seal = seal_key_arg(seal_key)?;
     let surface = if quoted_triple_syntax.is_empty() {
         rete_core::ingest::QuotedTripleSurface::default()
     } else {
@@ -199,7 +235,58 @@ pub fn build_with_card_syntax(
             ))
         })?
     };
-    build_card_surface(text, format, card_json, surface)
+    build_card_surface(text, format, card_json, surface, blobs, seal.as_ref())
+}
+
+/// The `blobs` argument of [`build_with_card_syntax`] and [`build_bytes`]:
+/// `rete build --blobs[=MIN]` in the browser. `true` stores every
+/// `xsd:base64Binary` object of at least [`rete_core::blob::DEFAULT_MIN`]
+/// decoded bytes (16 KiB) in the blob section, a number sets that threshold
+/// (a whole number of bytes, at least 1), and `undefined`, `null` or `false`
+/// writes no section. Anything else is refused by name.
+/// The `seal_key` argument of the builders: 64 hex characters, or nothing.
+fn seal_key_arg(k: Option<String>) -> Result<Option<rete_core::seal::SealPlan>, JsValue> {
+    k.map(|spec| rete_core::seal::SealPlan::from_spec(&spec).map_err(js_error))
+        .transpose()
+}
+
+/// A key as the libraries take it: 64 hex characters (a trailing newline is fine).
+fn parse_seal_key(h: &str) -> Result<rete_core::seal::SealKey, JsValue> {
+    rete_core::seal::SealKey::from_file_bytes(h.as_bytes())
+        .map_err(|_| js_error("a seal key is 64 hex characters"))
+}
+
+fn blobs_arg(v: &JsValue) -> Result<Option<usize>, JsValue> {
+    if v.is_undefined() || v.is_null() {
+        return Ok(None);
+    }
+    if let Some(on) = v.as_bool() {
+        return Ok(on.then_some(rete_core::blob::DEFAULT_MIN));
+    }
+    match v.as_f64() {
+        Some(n) if n.is_finite() && n >= 1.0 && n.fract() == 0.0 && n <= u32::MAX as f64 => {
+            Ok(Some(n as usize))
+        }
+        _ => Err(js_error(
+            "blobs must be true, false or a whole number of bytes, at least 1",
+        )),
+    }
+}
+
+/// Does this Turtle/TriG text use `<< s p o >>` with no `VERSION` directive? Under
+/// the default RDF 1.2 surface that is read as a reifier, which is not what an
+/// RDF-star author meant. A host that did not choose a surface should show
+/// [`reifier_notice_text`] when this is true.
+#[wasm_bindgen]
+pub fn reifier_notice(text: &str) -> bool {
+    rete_core::ingest::reifier_notice(text)
+}
+
+/// The sentence to show when [`reifier_notice`] is true; the caller finishes it
+/// with its own spelling of the opt-out (`quotedTripleSyntax: "rdf-star"`).
+#[wasm_bindgen]
+pub fn reifier_notice_text() -> String {
+    rete_core::ingest::RDF12_REIFIER_NOTICE.to_string()
 }
 
 fn build_card_surface(
@@ -207,10 +294,19 @@ fn build_card_surface(
     format: &str,
     card_json: &str,
     surface: rete_core::ingest::QuotedTripleSurface,
+    blobs: Option<usize>,
+    seal: Option<&rete_core::seal::SealPlan>,
 ) -> Result<Vec<u8>, JsValue> {
     let quads = rete_core::ingest::parse_statements_audited_surface(text, format, None, surface)
         .map_err(err)?;
-    build_card_quads(quads, ("string", text.as_bytes()), format, card_json)
+    build_card_quads(
+        quads,
+        ("string", text.as_bytes()),
+        format,
+        card_json,
+        blobs,
+        seal,
+    )
 }
 
 /// The tail of [`build_card_surface`], after the input is parsed: shared with
@@ -220,33 +316,62 @@ fn build_card_quads(
     input: (&str, &[u8]),
     format: &str,
     card_json: &str,
+    blobs: Option<usize>,
+    seal: Option<&rete_core::seal::SealPlan>,
 ) -> Result<Vec<u8>, JsValue> {
     if quads.is_empty() {
         return Err(js_error(
             "no statements parsed (empty input or only comments)",
         ));
     }
+    let opts = rete_core::ingest::AssembleOptions {
+        blobs,
+        seal,
+        ..rete_core::ingest::AssembleOptions::bindings()
+    };
     if card_json.trim().is_empty() {
         let read = quads.len() as u64;
-        let (bytes, stats) = rete_core::ingest::assemble_dataset_quad(quads, &[]);
-        return finish_build(bytes, "build_with_card", format, input, &stats, read);
+        let (bytes, stats) =
+            rete_core::ingest::assemble_dataset_checked(quads, &opts, |_, _| Vec::new())
+                .map_err(err)?;
+        return finish_build(
+            bytes,
+            "build_with_card",
+            format,
+            input,
+            &stats,
+            read,
+            blobs,
+            seal,
+        );
     }
     let curated = validated_card(card_json)?;
     let read = quads.len() as u64;
     // The counts are only known once the dictionary and indexes exist, so the
     // card is serialized from inside the writer rather than handed in whole.
-    let (bytes, stats) = rete_core::ingest::assemble_dataset_with_quad(quads, move |stats, _| {
-        let card = rete_core::card::compose_curated_card(
-            curated,
-            stats.default_triples as u64,
-            stats.statements as u64,
-            stats.named_graphs as u64,
-            stats.terms as u64,
-            rete_core::LEGACY_FORMAT_VERSION,
-        );
-        serde_json::to_vec(&card).expect("card serializes")
-    });
-    finish_build(bytes, "build_with_card", format, input, &stats, read)
+    let (bytes, stats) =
+        rete_core::ingest::assemble_dataset_checked(quads, &opts, move |stats, _| {
+            let card = rete_core::card::compose_curated_card(
+                curated,
+                stats.default_triples as u64,
+                stats.statements as u64,
+                stats.named_graphs as u64,
+                stats.terms as u64,
+                rete_core::LEGACY_FORMAT_VERSION,
+            );
+            serde_json::to_vec(&card).expect("card serializes")
+        })
+        .map_err(err)?;
+    finish_build(
+        bytes,
+        "build_with_card",
+        format,
+        input,
+        &stats,
+        read,
+        blobs,
+        seal,
+    )
 }
 
 /// [`build_with_card_syntax`] for input held as **bytes**: any text format
@@ -254,21 +379,40 @@ fn build_card_quads(
 /// format, which has no text form and so cannot go through the `&str`
 /// builders. Same card and quoted-triple rules, same file out. The Jelly
 /// reader is the one `rete build` uses ([`rete_core::ingest::parse_jelly_bytes`]);
-/// the whole file must be in memory, as every browser build is.
+/// the whole file must be in memory, as every browser build is. `blobs` is
+/// [`build_with_card_syntax`]'s.
 #[wasm_bindgen]
 pub fn build_bytes(
     bytes: &[u8],
     format: &str,
     card_json: &str,
     quoted_triple_syntax: &str,
+    blobs: JsValue,
+    seal_key: Option<String>,
 ) -> Result<Vec<u8>, JsValue> {
     if format != "jelly" {
         let text = std::str::from_utf8(bytes)
             .map_err(|e| js_error(format!("input is not valid UTF-8 text: {e}")))?;
-        return build_with_card_syntax(text, format, card_json, quoted_triple_syntax);
+        return build_with_card_syntax(
+            text,
+            format,
+            card_json,
+            quoted_triple_syntax,
+            blobs,
+            seal_key,
+        );
     }
+    let blobs = blobs_arg(&blobs)?;
+    let seal = seal_key_arg(seal_key)?;
     let quads = rete_core::ingest::parse_jelly_bytes(bytes).map_err(err)?;
-    build_card_quads(quads, ("bytes", bytes), format, card_json)
+    build_card_quads(
+        quads,
+        ("bytes", bytes),
+        format,
+        card_json,
+        blobs,
+        seal.as_ref(),
+    )
 }
 
 /// [`build_with_card`], but the card also carries the **auto-derived profile**
@@ -342,6 +486,8 @@ pub fn build_with_derived_card(
         ("string", text.as_bytes()),
         &stats,
         read,
+        None,
+        None,
     )
 }
 
@@ -533,6 +679,47 @@ pub fn cypher_to_sparql(query: &str, names: &str) -> Result<String, JsValue> {
     cypher_to_sparql_with(query, &resolver).map_err(err)
 }
 
+/// Translate a **GQL** (ISO/IEC 39075) read query to SPARQL against a
+/// vocabulary given as JSON, the way [`cypher_to_sparql`] does: the playground's
+/// GQL tab has the dataset's schema, not the file, at hand. Nothing is
+/// evaluated. Throws with a readable message when the query is outside what is
+/// read or a name cannot be resolved. A file in hand translates with
+/// `Graph.gql_to_sparql(query)`, which reads the names from the file itself.
+///
+/// `names` is `{"classes": [...], "predicates": [...], "labels": {iri: label},
+/// "typePredicate": iri}`, exactly what `cypher_to_sparql` takes; both look a
+/// bare name up with the same routine.
+#[wasm_bindgen]
+pub fn gql_to_sparql(query: &str, names: &str) -> Result<String, JsValue> {
+    let spec: serde_json::Value = if names.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(names).map_err(|e| js_error(format!("names: {e}")))?
+    };
+    let strings = |key: &str| -> Vec<String> {
+        spec.get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut vocab = rete_core::query::Vocabulary::new(strings("classes"), strings("predicates"));
+    if let Some(labels) = spec.get("labels").and_then(|v| v.as_object()) {
+        vocab = vocab.with_labels(
+            labels
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| (k.as_str(), v))),
+        );
+    }
+    if let Some(tp) = spec.get("typePredicate").and_then(|v| v.as_str()) {
+        vocab = vocab.with_type_predicate(tp);
+    }
+    rete_core::query::gql_to_sparql_with(&vocab, query).map_err(err)
+}
+
 /// The embedded **Dataset Card** — the file's own self-description (title,
 /// description, license, provenance, counts, example queries) as the JSON text
 /// it was written with, or `undefined` when the file carries none. Reads the
@@ -700,10 +887,29 @@ pub struct Graph {
 #[wasm_bindgen]
 impl Graph {
     /// Open a `.rete` image and keep it resident for repeated querying.
+    ///
+    /// `keys`, optional, are the seal keys of this graph (64 hex characters
+    /// each): its sealed values then read back as the original
+    /// `xsd:base64Binary` literals. They belong to this handle alone. A key that
+    /// fits no slot of the file is refused by its id; a sealed item that does not
+    /// open makes the query that reads it throw, naming the item.
+    ///
+    /// `identity` (`AGE-SECRET-KEY-1...` strings) and `passphrase` open an
+    /// **age-encrypted** image (`.rete.age`): it is decrypted into memory, and
+    /// the identities are used for this open alone. Without them the open throws,
+    /// naming the reason.
     #[wasm_bindgen(constructor)]
-    pub fn new(bytes: &[u8]) -> Result<Graph, JsValue> {
+    pub fn new(
+        bytes: &[u8],
+        keys: Option<Vec<String>>,
+        identity: Option<Vec<String>>,
+        passphrase: Option<String>,
+    ) -> Result<Graph, JsValue> {
+        let ids = age_identities(identity, passphrase)?;
+        let rete = rete_core::age::with_identities(ids, || open(bytes))?;
+        attach_keys(&rete, keys)?;
         Ok(Graph {
-            rete: Rc::new(open(bytes)?),
+            rete: Rc::new(rete),
             file_len: bytes.len(),
             build_info: rete_core::read_build_info(bytes)
                 .ok()
@@ -711,6 +917,13 @@ impl Graph {
                 .filter(|b| !b.is_empty())
                 .map(|b| String::from_utf8_lossy(&b).into_owned()),
         })
+    }
+
+    /// Translate a GQL read query (`MATCH … RETURN …`) to SPARQL, resolving
+    /// its bare names against this file (`rete_core::gql_to_sparql`). Run the
+    /// result with any of the `query*` methods.
+    pub fn gql_to_sparql(&self, query: &str) -> Result<String, JsValue> {
+        rete_core::gql_to_sparql(&self.rete, query).map_err(err)
     }
 
     /// A **lazy, resumable cursor** over the quads of this graph — the streaming
@@ -747,13 +960,17 @@ impl Graph {
 
     /// See [`query`].
     pub fn query(&self, query: &str, format: &str) -> Result<String, JsValue> {
-        query_json(&self.rete, query, format, "")
+        let s = query_json(&self.rete, query, format, "")?;
+        seal_guard(&self.rete)?;
+        Ok(s)
     }
 
     /// As [`query`], with OWL 2 QL entailment on (`rdfs:subClassOf` /
     /// `subPropertyOf` / `domain` / `range` reasoning by query rewriting).
     pub fn query_reasoned(&self, query: &str, format: &str) -> Result<String, JsValue> {
-        query_json_reasoned(&self.rete, query, format, "")
+        let s = query_json_reasoned(&self.rete, query, format, "")?;
+        seal_guard(&self.rete)?;
+        Ok(s)
     }
 
     /// As [`query`], with explicit opt-in toggles: `reason` (OWL 2 QL
@@ -761,14 +978,24 @@ impl Graph {
     /// outside `GRAPH` matches the merge of the default graph and every named
     /// graph, the Virtuoso / GraphDB / Jena TDB mode; non-standard, so plain
     /// [`Graph::query`] never does this).
+    ///
+    /// `limits` is optional JSON, `{"maxRowsHeld":…,"maxFetchBytes":…,"timeoutMs":…,
+    /// "maxResultRows":…}` with every key optional. A query that passes one throws a
+    /// `BudgetExceededError` (`budget`, `limit`, `reached`) and returns nothing in
+    /// part; `query_rows`, `query_rows_stream`, `query_partition`, `node_terms` and the
+    /// `"limits"` member of the edge options take the same. See `limits.rs`.
     pub fn query_opts(
         &self,
         query: &str,
         format: &str,
         reason: bool,
         union_default: bool,
+        limits: Option<String>,
     ) -> Result<String, JsValue> {
-        query_json_with(&self.rete, query, format, "", reason, union_default)
+        let limits = limits::parse(limits.as_deref())?;
+        let s = query_json_with(&self.rete, query, format, "", reason, union_default, limits)?;
+        seal_guard(&self.rete)?;
+        Ok(s)
     }
 
     /// Run a SELECT to a **result handle**: the rows stay dictionary ids and
@@ -778,8 +1005,12 @@ impl Graph {
         query: &str,
         reason: bool,
         union_default: bool,
+        limits: Option<String>,
     ) -> Result<QueryRows, JsValue> {
-        QueryRows::run(&self.rete, query, reason, union_default, false)
+        let limits = limits::parse(limits.as_deref())?;
+        let rows = QueryRows::run(&self.rete, query, reason, union_default, false, limits)?;
+        seal_guard(&self.rete)?;
+        Ok(rows)
     }
 
     /// As [`query_rows`](Self::query_rows), handing the rows to `on_rows` while
@@ -800,8 +1031,10 @@ impl Graph {
         on_rows: &js_sys::Function,
         wanted: usize,
         every_ms: f64,
+        limits: Option<String>,
     ) -> Result<QueryRows, JsValue> {
-        query_rows_streamed(
+        let limits = limits::parse(limits.as_deref())?;
+        let rows = query_rows_streamed(
             &self.rete,
             query,
             reason,
@@ -810,7 +1043,52 @@ impl Graph {
             on_rows,
             wanted,
             every_ms,
-        )
+            limits,
+        )?;
+        seal_guard(&self.rete)?;
+        Ok(rows)
+    }
+
+    /// How many nodes the file numbers: its own node ids are `0..node_count`.
+    pub fn node_count(&self) -> u32 {
+        self.rete.dictionary().node_count()
+    }
+
+    /// The edges as integer columns, no term decoded: every triple of the
+    /// graph whose object is a node (not a literal). `options` is a JSON object
+    /// (`predicates`, `graph`, `union`, `withPredicate`, `ids`: `"dense"` or
+    /// `"dictionary"`). See `rete_core::edges` and docs/graph-algorithms.md.
+    pub fn edges(&self, options: &str) -> Result<EdgeArrays, JsValue> {
+        edges::edge_arrays(&self.rete, options)
+    }
+
+    /// The same edges in chunks (`EdgeStream.next_chunk(maxEdges)`), for a graph
+    /// that should not be held whole. Dense numbering reads the index twice.
+    pub fn edge_chunks(&self, options: &str) -> Result<EdgeStream, JsValue> {
+        edges::edge_stream(&self.rete, options)
+    }
+
+    /// The graph as a CSR (`direction`: `"out"` or `"in"`, `simple`).
+    pub fn csr(&self, options: &str) -> Result<CsrArrays, JsValue> {
+        edges::csr(&self.rete, options)
+    }
+
+    /// The columns of a SELECT as node ids (`vars`, `nulls`, `ids`, `reason`,
+    /// `union` in `options`).
+    pub fn query_edges(&self, query: &str, options: &str) -> Result<QueryColumns, JsValue> {
+        edges::query_columns(&self.rete, query, options)
+    }
+
+    /// The terms of these file node ids, a JSON array (`null` for an unknown id).
+    pub fn node_terms(&self, ids: &[u32], limits: Option<String>) -> Result<String, JsValue> {
+        let t = edges::node_terms(&self.rete, ids, limits)?;
+        seal_guard(&self.rete)?;
+        Ok(t)
+    }
+
+    /// The terms of these predicate ids (1-based), a JSON array.
+    pub fn predicate_terms(&self, ids: &[u32]) -> String {
+        edges::predicate_terms(&self.rete, ids)
     }
 
     /// Plan running `query` as chunks split by the values of `var` — see
@@ -831,8 +1109,12 @@ impl Graph {
         reason: bool,
         var: &str,
         keys: Vec<String>,
+        limits: Option<String>,
     ) -> Result<String, JsValue> {
-        query_partition_json(&self.rete, query, format, reason, var, &keys)
+        let limits = limits::parse(limits.as_deref())?;
+        let s = query_partition_json(&self.rete, query, format, reason, var, &keys, limits)?;
+        seal_guard(&self.rete)?;
+        Ok(s)
     }
 
     /// See [`query_triples`].
@@ -845,6 +1127,7 @@ impl Graph {
         let rows = self
             .rete
             .query(subject.as_deref(), predicate.as_deref(), object.as_deref());
+        seal_guard(&self.rete)?;
         serde_json::to_string(&rows).map_err(err)
     }
 
@@ -1072,8 +1355,9 @@ impl QueryRows {
         reason: bool,
         union_default: bool,
         remote: bool,
+        limits: rete_core::QueryLimits,
     ) -> Result<QueryRows, JsValue> {
-        Self::run_with(rete, query, reason, union_default, remote, None)
+        Self::run_with(rete, query, reason, union_default, remote, limits, None)
     }
 
     /// [`run`](Self::run), handing the rows to `sink` as they surface.
@@ -1083,17 +1367,20 @@ impl QueryRows {
         reason: bool,
         union_default: bool,
         remote: bool,
+        limits: rete_core::QueryLimits,
         sink: Option<&mut dyn rete_core::RowSink>,
     ) -> Result<QueryRows, JsValue> {
         let opts = QueryOpts {
             reason,
             union_default_graph: union_default,
+            limits,
+            ..QueryOpts::default()
         };
         let rows = match sink {
             Some(sink) => rete_core::eval_select_rows_streaming(rete, query, opts, sink),
             None => rete_core::eval_select_rows(rete, query, opts),
         }
-        .map_err(err)?;
+        .map_err(limits::sparql_error)?;
         Ok(QueryRows {
             rete: rete.clone(),
             rows,
@@ -1146,6 +1433,7 @@ fn query_rows_streamed(
     on_rows: &js_sys::Function,
     wanted: usize,
     every_ms: f64,
+    limits: rete_core::QueryLimits,
 ) -> Result<QueryRows, JsValue> {
     let mut sink = JsRowSink {
         on_rows,
@@ -1153,7 +1441,15 @@ fn query_rows_streamed(
         every_ms,
         last: js_sys::Date::now(),
     };
-    QueryRows::run_with(rete, query, reason, union_default, remote, Some(&mut sink))
+    QueryRows::run_with(
+        rete,
+        query,
+        reason,
+        union_default,
+        remote,
+        limits,
+        Some(&mut sink),
+    )
 }
 
 #[wasm_bindgen]
@@ -1181,6 +1477,7 @@ impl QueryRows {
         if self.remote {
             incomplete_guard(&self.rete, "query")?;
         }
+        seal_guard(&self.rete)?;
         let start = offset.min(self.rows.len());
         let out = QueryOutput::Select(self.rows.vars().to_vec(), page);
         let mut extra = format!(
@@ -1216,9 +1513,10 @@ pub struct QuadCursor {
     buffered: std::vec::IntoIter<TermTriple>,
     rete: Rc<Rete>,
     /// `next_nquads` respells quoted triples into the RDF 1.2 triple-term
-    /// surface `<<( s p o )>>`. Off until [`QuadCursor::set_quoted_triple_syntax`]
-    /// asks for `"rdf12"`, and off whatever is asked when the header says the
-    /// file holds no quoted triple — so such a dump is byte-for-byte unchanged.
+    /// surface `<<( s p o )>>`: on from the start, switched off by
+    /// [`QuadCursor::set_quoted_triple_syntax`] with `"rdf-star"`, and off
+    /// whatever is asked when the header says the file holds no quoted triple —
+    /// so such a dump is byte-for-byte unchanged.
     rdf12: bool,
 }
 
@@ -1268,8 +1566,10 @@ impl QuadCursor {
             o: term(o),
             slot_done: false,
             buffered: Vec::new().into_iter(),
+            // RDF 1.2 triple terms by default, as `rete export` writes them; a
+            // file with no quoted triple is written the same either way.
+            rdf12: rete.header().has_quoted_triples(),
             rete,
-            rdf12: false,
         }
     }
 
@@ -1334,6 +1634,7 @@ impl QuadCursor {
     /// Refuse to end a dump that silently lost bytes to a failed range fetch —
     /// a truncated export is worse than a failed one.
     fn guard(&self) -> Result<(), JsValue> {
+        seal_guard(&self.rete)?;
         if self.finished() {
             incomplete_guard(&self.rete, "dump")?;
         }
@@ -1449,9 +1750,10 @@ impl QuadCursor {
     /// How [`next_nquads`](Self::next_nquads) spells a quoted triple — the
     /// values of `rete export --quoted-triple-syntax`:
     ///
-    /// - `"rdf-star"` (or `""`; the cursor's initial state): `<<s p o>>`, the
-    ///   stored token, verbatim — what this cursor always wrote.
-    /// - `"rdf12"`: the RDF 1.2 triple term `<<( s p o )>>`, nested terms too,
+    /// - `"rdf-star"`: `<<s p o>>`, the stored token, verbatim — what this cursor
+    ///   wrote before 0.8.
+    /// - `"rdf12"` (or `""`; the cursor's initial state, as in `rete export`):
+    ///   the RDF 1.2 triple term `<<( s p o )>>`, nested terms too,
     ///   which current RDF 1.2 parsers (Oxigraph 0.5, Jena 5) load. RDF 1.2
     ///   admits a triple term in object position only, so a quoted triple in a
     ///   statement's subject/predicate (or in another's subject) makes the next
@@ -1461,7 +1763,7 @@ impl QuadCursor {
     /// is written byte-for-byte the same under both.
     pub fn set_quoted_triple_syntax(&mut self, syntax: &str) -> Result<(), JsValue> {
         let surface = if syntax.is_empty() {
-            rete_core::ingest::QuotedTripleSurface::RdfStar
+            rete_core::ingest::QuotedTripleSurface::Rdf12
         } else {
             rete_core::ingest::QuotedTripleSurface::parse(syntax).ok_or_else(|| {
                 js_error(format!(
@@ -1531,8 +1833,20 @@ impl RemoteGraph {
     /// querying. The first query faults in the dictionary chunks + index tiles it
     /// needs; later queries on this handle reuse them and the block cache.
     #[wasm_bindgen(constructor)]
-    pub fn new(url: &str) -> Result<RemoteGraph, JsValue> {
-        let (reader, rete) = open_url(url)?;
+    ///
+    /// `identity` and `passphrase` open an **age-encrypted** `.rete.age`: the
+    /// reader decrypts the 64 KiB chunks the query touches, so a ranged read
+    /// costs the same requests as a plain file. The identities are used for this
+    /// open alone. Without them the open throws, naming the reason.
+    pub fn new(
+        url: &str,
+        keys: Option<Vec<String>>,
+        identity: Option<Vec<String>>,
+        passphrase: Option<String>,
+    ) -> Result<RemoteGraph, JsValue> {
+        let ids = age_identities(identity, passphrase)?;
+        let (reader, rete) = open_url_with(url, ids.as_ref())?;
+        attach_keys(&rete, keys)?;
         Ok(RemoteGraph {
             reader,
             rete: Rc::new(rete),
@@ -1560,18 +1874,25 @@ impl RemoteGraph {
         QuadCursor::start(self.rete.clone(), graph, s, p, o)
     }
 
-    /// `{ fileLength, bytes, requests, base }` — CUMULATIVE physical fetches
-    /// since this session opened. The worker diffs successive calls to report a
+    /// `{ fileLength, bytes, requests, base, serviceBytes, serviceRequests }` —
+    /// CUMULATIVE physical fetches
+    /// since this session opened. `serviceBytes` and `serviceRequests` are what
+    /// the `.rete` files opened for `SERVICE` blocks have read (every file this
+    /// instance opened, not only this session's); `bytes` and `requests` are
+    /// the graph itself. The worker diffs successive calls to report a
     /// single query's traffic (a fully cached re-run adds ~0). `fileLength` is
     /// the **graph's** length and `base` the byte offset it starts at: `0` for an
     /// ordinary `.rete`, and the size of the HTML shell for a polyglot file.
     pub fn stats(&self) -> String {
+        let (service_bytes, service_requests) = service_traffic();
         format!(
-            r#"{{"schemaVersion":1,"fileLength":{},"bytes":{},"requests":{},"base":{}}}"#,
+            r#"{{"schemaVersion":1,"fileLength":{},"bytes":{},"requests":{},"base":{},"serviceBytes":{},"serviceRequests":{}}}"#,
             self.reader.len(),
             self.reader.bytes_read(),
             self.reader.requests(),
-            self.reader.base
+            self.reader.base,
+            service_bytes,
+            service_requests
         )
     }
 
@@ -1618,11 +1939,68 @@ impl RemoteGraph {
         format: &str,
         reason: bool,
         union_default: bool,
+        limits: Option<String>,
     ) -> Result<String, JsValue> {
         self.rete.reset_load_failures();
-        let s = query_json_with(&self.rete, query, format, "", reason, union_default)?;
+        let limits = limits::parse(limits.as_deref())?;
+        let s = query_json_with(&self.rete, query, format, "", reason, union_default, limits)?;
         incomplete_guard(&self.rete, "query")?;
         Ok(s)
+    }
+
+    /// How many nodes the file numbers: its own node ids are `0..node_count`.
+    pub fn node_count(&self) -> u32 {
+        self.rete.dictionary().node_count()
+    }
+
+    /// The edges as integer columns, no term decoded: every triple of the
+    /// graph whose object is a node (not a literal). `options` is a JSON object
+    /// (`predicates`, `graph`, `union`, `withPredicate`, `ids`: `"dense"` or
+    /// `"dictionary"`). See `rete_core::edges` and docs/graph-algorithms.md.
+    pub fn edges(&self, options: &str) -> Result<EdgeArrays, JsValue> {
+        self.rete.reset_load_failures();
+        let out = edges::edge_arrays(&self.rete, options)?;
+        incomplete_guard(&self.rete, "edges")?;
+        Ok(out)
+    }
+
+    /// The same edges in chunks (`EdgeStream.next_chunk(maxEdges)`), for a graph
+    /// that should not be held whole. Dense numbering reads the index twice.
+    pub fn edge_chunks(&self, options: &str) -> Result<EdgeStream, JsValue> {
+        self.rete.reset_load_failures();
+        let out = edges::edge_stream(&self.rete, options)?;
+        incomplete_guard(&self.rete, "edges")?;
+        Ok(out)
+    }
+
+    /// The graph as a CSR (`direction`: `"out"` or `"in"`, `simple`).
+    pub fn csr(&self, options: &str) -> Result<CsrArrays, JsValue> {
+        self.rete.reset_load_failures();
+        let out = edges::csr(&self.rete, options)?;
+        incomplete_guard(&self.rete, "edges")?;
+        Ok(out)
+    }
+
+    /// The columns of a SELECT as node ids (`vars`, `nulls`, `ids`, `reason`,
+    /// `union` in `options`).
+    pub fn query_edges(&self, query: &str, options: &str) -> Result<QueryColumns, JsValue> {
+        self.rete.reset_load_failures();
+        let out = edges::query_columns(&self.rete, query, options)?;
+        incomplete_guard(&self.rete, "edges")?;
+        Ok(out)
+    }
+
+    /// The terms of these file node ids, a JSON array (`null` for an unknown id).
+    pub fn node_terms(&self, ids: &[u32], limits: Option<String>) -> Result<String, JsValue> {
+        self.rete.reset_load_failures();
+        let out = edges::node_terms(&self.rete, ids, limits)?;
+        incomplete_guard(&self.rete, "edges")?;
+        Ok(out)
+    }
+
+    /// The terms of these predicate ids (1-based), a JSON array.
+    pub fn predicate_terms(&self, ids: &[u32]) -> String {
+        edges::predicate_terms(&self.rete, ids)
     }
 
     /// See [`Graph::query_rows`]. The query's reads happen here; each
@@ -1632,9 +2010,11 @@ impl RemoteGraph {
         query: &str,
         reason: bool,
         union_default: bool,
+        limits: Option<String>,
     ) -> Result<QueryRows, JsValue> {
         self.rete.reset_load_failures();
-        let rows = QueryRows::run(&self.rete, query, reason, union_default, true)?;
+        let limits = limits::parse(limits.as_deref())?;
+        let rows = QueryRows::run(&self.rete, query, reason, union_default, true, limits)?;
         incomplete_guard(&self.rete, "query")?;
         Ok(rows)
     }
@@ -1657,8 +2037,10 @@ impl RemoteGraph {
         on_rows: &js_sys::Function,
         wanted: usize,
         every_ms: f64,
+        limits: Option<String>,
     ) -> Result<QueryRows, JsValue> {
         self.rete.reset_load_failures();
+        let limits = limits::parse(limits.as_deref())?;
         let rows = query_rows_streamed(
             &self.rete,
             query,
@@ -1668,9 +2050,19 @@ impl RemoteGraph {
             on_rows,
             wanted,
             every_ms,
+            limits,
         )?;
         incomplete_guard(&self.rete, "query")?;
         Ok(rows)
+    }
+
+    /// See [`Graph::gql_to_sparql`]. Resolving a bare name reads the file's
+    /// predicate list and schema section (a few small range reads, once).
+    pub fn gql_to_sparql(&self, query: &str) -> Result<String, JsValue> {
+        self.rete.reset_load_failures();
+        let s = rete_core::gql_to_sparql(&self.rete, query).map_err(err)?;
+        incomplete_guard(&self.rete, "gql")?;
+        Ok(s)
     }
 
     /// See [`Graph::partition_plan`]. Reads the dictionary entries of the
@@ -1690,9 +2082,11 @@ impl RemoteGraph {
         reason: bool,
         var: &str,
         keys: Vec<String>,
+        limits: Option<String>,
     ) -> Result<String, JsValue> {
         self.rete.reset_load_failures();
-        let s = query_partition_json(&self.rete, query, format, reason, var, &keys)?;
+        let limits = limits::parse(limits.as_deref())?;
+        let s = query_partition_json(&self.rete, query, format, reason, var, &keys, limits)?;
         incomplete_guard(&self.rete, "query")?;
         Ok(s)
     }
@@ -2110,7 +2504,15 @@ fn query_json_opt(
     extra: &str,
     reason: bool,
 ) -> Result<String, JsValue> {
-    query_json_with(rete, query, format, extra, reason, false)
+    query_json_with(
+        rete,
+        query,
+        format,
+        extra,
+        reason,
+        false,
+        rete_core::QueryLimits::NONE,
+    )
 }
 
 /// The full-options variant: `reason` (OWL 2 QL) and `union_default` (the
@@ -2123,6 +2525,7 @@ fn query_json_with(
     extra: &str,
     reason: bool,
     union_default: bool,
+    limits: rete_core::QueryLimits,
 ) -> Result<String, JsValue> {
     let (out, warnings) = eval_query_with_warnings(
         rete,
@@ -2130,9 +2533,11 @@ fn query_json_with(
         QueryOpts {
             reason,
             union_default_graph: union_default,
+            limits,
+            ..QueryOpts::default()
         },
     )
-    .map_err(err)?;
+    .map_err(limits::sparql_error)?;
     write_with_warnings(&out, &warnings, format, extra)
 }
 
@@ -2170,13 +2575,16 @@ fn query_partition_json(
     reason: bool,
     var: &str,
     keys: &[String],
+    limits: rete_core::QueryLimits,
 ) -> Result<String, JsValue> {
     let opts = QueryOpts {
         reason,
         union_default_graph: false,
+        limits,
+        ..QueryOpts::default()
     };
-    let (out, warnings) =
-        rete_core::eval_query_partitioned(rete, query, opts, var, keys).map_err(err)?;
+    let (out, warnings) = rete_core::eval_query_partitioned(rete, query, opts, var, keys)
+        .map_err(limits::sparql_error)?;
     write_with_warnings(&out, &warnings, format, "")
 }
 
@@ -3161,6 +3569,7 @@ impl RangeReader for XhrRangeReader {
     /// non-206, a short read). On `null` we fall back to the sequential reads
     /// below, which keep the rigorous per-range validation.
     fn read_many(&self, ranges: &[(u64, u64)]) -> std::io::Result<Vec<Vec<u8>>> {
+        refuse_when_stopped()?;
         // Local: the whole batch is sliced in one call, in either build.
         if is_local_url(&self.url) {
             return read_local_ranges(&self.url, ranges);
@@ -3190,11 +3599,26 @@ impl RangeReader for XhrRangeReader {
     }
 }
 
+/// A query that a limit stopped (or whose time ran out: the clock is read here,
+/// at every request) sends nothing more: the engine is already draining what it
+/// holds, and each further request would only spend the bytes the limit was there
+/// to save. The error ends up as a failed tile, which the query boundary reports
+/// as the budget (a stopped query's answer is never returned).
+fn refuse_when_stopped() -> std::io::Result<()> {
+    if rete_core::guard::poll() {
+        return Err(std::io::Error::other(
+            "the query was stopped: a limit was reached",
+        ));
+    }
+    Ok(())
+}
+
 /// The raw transport, below the header cache in [`RangeReader::read_at`].
 impl XhrRangeReader {
     /// One real range request. Never consults the cached header window — this is
     /// what fills it.
     fn fetch_at(&self, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+        refuse_when_stopped()?;
         // Local: one `Blob.slice()` + `FileReaderSync`, in either build.
         if is_local_url(&self.url) {
             return read_local_ranges(&self.url, &[(offset, len)])?
@@ -3372,6 +3796,68 @@ impl rete_core::ServiceClient for XhrServiceClient {
     }
 }
 
+/// Opens a `SERVICE <iri>` whose path ends in `.rete` as a lazily read file
+/// over the same sync-XHR range reader as [`open_url`]; any other IRI is a
+/// SPARQL endpoint and is not probed (a probe would be a cross-origin range
+/// request at an endpoint that only wants a POST). The file is told from an
+/// endpoint by its magic number, not only its name: a `.rete` name whose bytes
+/// are something else is an error, never a POST. Worker-only, like every read.
+struct XhrOpener;
+
+impl rete_core::ReteOpener for XhrOpener {
+    fn open(&self, iri: &str) -> Result<Option<Rete>, String> {
+        let path = iri.split(['?', '#']).next().unwrap_or(iri);
+        if !path.ends_with(".rete") {
+            return Ok(None);
+        }
+        let msg = |e: JsValue| {
+            js_sys::Reflect::get(&e, &"message".into())
+                .ok()
+                .and_then(|m| m.as_string())
+                .or_else(|| e.as_string())
+                .unwrap_or_else(|| "failed".to_string())
+        };
+        let reader = RemoteReader::open(iri).map_err(|e| format!("{iri}: {}", msg(e)))?;
+        let head = reader
+            .view()
+            .read_at(0, 4.min(reader.len()))
+            .map_err(|e| format!("{iri}: {e}"))?;
+        if head != rete_core::MAGIC {
+            return Err(format!("{iri}: not a .rete file (no RETE magic)"));
+        }
+        let rete = open_reader(&reader, false, None).map_err(|e| format!("{iri}: {}", msg(e)))?;
+        SERVICE_READERS.with(|r| r.borrow_mut().push(reader.counting.clone()));
+        Ok(Some(rete))
+    }
+}
+
+thread_local! {
+    /// The counting readers of every `.rete` this instance opened to answer a
+    /// `SERVICE` block, so [`RemoteGraph::stats`] can say how much of a query's
+    /// traffic went to those files and not to the graph being queried. A
+    /// `Vec` of `Arc`s: a reader lives as long as the session that opened it.
+    static SERVICE_READERS: std::cell::RefCell<Vec<std::sync::Arc<CountingReader<XhrRangeReader>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Cumulative `(bytes, requests)` read from the files `SERVICE` blocks opened.
+fn service_traffic() -> (u64, u64) {
+    SERVICE_READERS.with(|r| {
+        r.borrow()
+            .iter()
+            .fold((0, 0), |(b, q), c| (b + c.bytes_read(), q + c.requests()))
+    })
+}
+
+/// The `SERVICE` client of a browser handle: endpoints over sync XHR, files
+/// over the range reader (see [`XhrOpener`]).
+fn service_client() -> Box<dyn rete_core::ServiceClient> {
+    Box::new(
+        rete_core::FileServices::new(Some(Box::new(XhrServiceClient)))
+            .with_opener(Box::new(XhrOpener)),
+    )
+}
+
 /// Run a SPARQL query against a **remote `.rete` URL**, fetching only the
 /// byte ranges the query needs: header, dictionary chunk directories, tile
 /// directories, then just the touched chunks and tiles (full scans coalesce
@@ -3426,6 +3912,9 @@ fn auto_block(len: u64) -> u64 {
 struct RemoteReader {
     counting: std::sync::Arc<CountingReader<XhrRangeReader>>,
     base: u64,
+    /// A browser `File` (`rete-local:`), not a URL: its reads are bound to this thread.
+    #[cfg_attr(not(feature = "threads"), allow(dead_code))]
+    local: bool,
 }
 
 impl RemoteReader {
@@ -3437,6 +3926,7 @@ impl RemoteReader {
         Ok(Self {
             counting: std::sync::Arc::new(CountingReader::new(xhr)),
             base,
+            local: is_local_url(url),
         })
     }
 
@@ -3498,7 +3988,30 @@ fn memory_budget() -> Option<u64> {
     }
 }
 
+/// The identities of an open, from the strings JS passes: `AGE-SECRET-KEY-1...`
+/// lines (an identity file's text is fine) and a passphrase.
+fn age_identities(
+    identity: Option<Vec<String>>,
+    passphrase: Option<String>,
+) -> Result<Option<rete_core::age::Identities>, JsValue> {
+    let mut ids = rete_core::age::Identities::new();
+    for text in identity.unwrap_or_default() {
+        ids.add_identity_file(&text).map_err(js_error)?;
+    }
+    if let Some(p) = passphrase.filter(|p| !p.is_empty()) {
+        ids.add_passphrase(p);
+    }
+    Ok((!ids.is_empty()).then_some(ids))
+}
+
 fn open_url(url: &str) -> Result<(RemoteReader, Rete), JsValue> {
+    open_url_with(url, None)
+}
+
+fn open_url_with(
+    url: &str,
+    ids: Option<&rete_core::age::Identities>,
+) -> Result<(RemoteReader, Rete), JsValue> {
     // `reader` counts the PHYSICAL fetches; a read-through block cache above it
     // turns the query's scattered range reads into a few aligned block fetches
     // (and reuses them) — working over any single-range backend (S3, a CDN),
@@ -3506,28 +4019,90 @@ fn open_url(url: &str) -> Result<(RemoteReader, Rete), JsValue> {
     // `read_many`, so a multi-range host coalesces them further. The block size
     // is auto-tuned from the file size (known at open, no download).
     let reader = RemoteReader::open(url)?;
+    let rete = open_reader(&reader, true, ids)?;
+    Ok((reader, rete))
+}
+
+/// Open the file behind `reader` lazily. `services`: attach the `SERVICE`
+/// client (a file opened to answer a `SERVICE` block has none: a block inside
+/// a block is refused).
+fn open_reader(
+    reader: &RemoteReader,
+    services: bool,
+    ids: Option<&rete_core::age::Identities>,
+) -> Result<Rete, JsValue> {
     let budget = memory_budget();
     let split = rete_core::split_memory_budget(budget.unwrap_or(u64::MAX));
-    let cached = std::sync::Arc::new(
-        BlockCacheReader::new(reader.counting.clone(), auto_block(reader.len()))
-            .with_cache_cap(split.block_cache.min(rete_core::DEFAULT_CACHE_CAP)),
-    );
-    // The offset shim sits ABOVE the cache so blocks stay aligned to the
-    // resource's absolute offsets (a plain file's base is 0 — a no-op).
-    let mut rete = Rete::open_ranged_lazy(OffsetReader::new(cached, reader.base)).map_err(err)?;
+    let cap = split.block_cache.min(rete_core::DEFAULT_CACHE_CAP);
+    // An age file is decrypted BELOW the block cache, so a block is a chunk
+    // span of plaintext and the cache holds plaintext in memory only. What the
+    // network returned (ciphertext) is all that ever leaves this reader.
+    let head_len = reader.len().min(rete_core::age::MAGIC.len() as u64);
+    let head = reader.view().read_at(0, head_len).map_err(err)?;
+    let mut rete = match rete_core::age::detect(&head) {
+        rete_core::age::Detect::Armored => return Err(err(rete_core::age::AgeError::Armored)),
+        rete_core::age::Detect::Age => {
+            let ids = ids.cloned().unwrap_or_default();
+            let plain = rete_core::age::AgeReader::open(reader.view(), &ids).map_err(err)?;
+            let block = auto_block(plain.len());
+            let cached =
+                std::sync::Arc::new(BlockCacheReader::new(plain, block).with_cache_cap(cap));
+            Rete::open_ranged_lazy(cached).map_err(err)?
+        }
+        rete_core::age::Detect::Plain => {
+            let cached = std::sync::Arc::new(
+                BlockCacheReader::new(reader.counting.clone(), auto_block(reader.len()))
+                    .with_cache_cap(cap),
+            );
+            // The offset shim sits ABOVE the cache so blocks stay aligned to the
+            // resource's absolute offsets (a plain file's base is 0 — a no-op).
+            Rete::open_ranged_lazy(OffsetReader::new(cached, reader.base)).map_err(err)?
+        }
+    };
     // The caches of decoded chunks and tiles get their share of the budget.
     // There is no disk to spill a `COUNT(DISTINCT)` to here: that stays in
     // memory whatever the budget.
     rete.set_memory_budget(budget);
     rete.set_spill_threshold(None);
-    // SERVICE blocks federate to remote SPARQL endpoints over sync XHR.
-    rete.set_service_client(Box::new(XhrServiceClient));
-    Ok((reader, rete))
+    // A browser `File` is read with `FileReaderSync` on a `Blob` that belongs to
+    // THIS worker's JS realm: no pool thread can read it, so a query over it
+    // never fans out (see `rete_core::Rete::set_reads_thread_bound`).
+    #[cfg(feature = "threads")]
+    rete.set_reads_thread_bound(reader.local);
+    // SERVICE blocks federate to remote SPARQL endpoints over sync XHR, or to
+    // `.rete` files over the range reader.
+    if services {
+        rete.set_service_client(service_client());
+    }
+    Ok(rete)
 }
 
 /// Turn a partial lazy fetch into a hard error: a `*_url` task must never
 /// return a result computed over silently-incomplete data.
+/// A sealed item that did not open is an error that names it, never a silent
+/// `rete:sealed` term in an answer.
+fn seal_guard(rete: &Rete) -> Result<(), JsValue> {
+    match rete.dictionary().blobs().and_then(|b| b.take_error()) {
+        Some(e) => Err(js_error(e)),
+        None => Ok(()),
+    }
+}
+
+/// Give a graph its seal keys (hex), each matched by key id to a slot.
+fn attach_keys(rete: &Rete, keys: Option<Vec<String>>) -> Result<(), JsValue> {
+    let keys = keys
+        .unwrap_or_default()
+        .iter()
+        .map(|k| parse_seal_key(k))
+        .collect::<Result<Vec<_>, _>>()?;
+    if keys.is_empty() {
+        return Ok(());
+    }
+    rete.set_seal_keys(&keys).map_err(err)
+}
+
 fn incomplete_guard(rete: &Rete, what: &str) -> Result<(), JsValue> {
+    seal_guard(rete)?;
     if rete.index_incomplete() {
         return Err(js_error(format!(
             "a range fetch failed mid-{what}; refusing to return incomplete results"
@@ -4221,18 +4796,70 @@ fn format_shacl_text(report: &ValidationReport) -> String {
     out
 }
 
-// --- EXPERIMENTAL: real browser-thread parallelism (feature = "threads") ------
+// --- Browser threads (feature = "threads") -----------------------------------
 //
-// Only compiled when the `threads` feature is on (a nightly + build-std wasm
-// build, served cross-origin-isolated). The default build never sees any of
-// this, so it stays single-threaded and `file://`-able.
+// Only compiled in the threaded engine (`scripts/build_wasm_threads.sh`: a
+// nightly + build-std wasm build over one shared memory, served cross-origin
+// isolated). The default build never sees any of this, so it stays
+// single-threaded and `file://`-able.
+//
+// What runs on the pool is a grouped query (`rete_core::query_threads`, the
+// same slicing the native engine uses) and `reach_parallel`. Everything else is
+// as serial as in the default engine. The threaded engine must live in a Web
+// Worker: a pool thread blocks on `Atomics.wait`, which a page's main thread may
+// not call.
+
+// The threaded engine's allocator: small blocks off the system allocator's one
+// lock (docs/parallel-browser.md, crates/rete-wasm/src/slot_alloc.rs). The default
+// engine keeps the system allocator.
+#[cfg(any(test, all(feature = "threads", target_arch = "wasm32")))]
+mod slot_alloc;
+#[cfg(all(feature = "threads", target_arch = "wasm32"))]
+#[global_allocator]
+static ALLOCATOR: slot_alloc::SlotAlloc = slot_alloc::SlotAlloc::new();
+
+#[cfg(all(feature = "threads", feature = "asyncify"))]
+compile_error!("`threads` and `asyncify` are two different engines: build one or the other");
 
 /// Re-export wasm-bindgen-rayon's thread-pool initializer. JS MUST
-/// `await initThreadPool(n)` once (after the module `init()`) before calling
-/// [`reach_parallel`], or any rayon use will panic. Backed by Web Workers +
-/// `SharedArrayBuffer`, so the page must be cross-origin isolated (COOP/COEP).
+/// `await initThreadPool(n)` once (after the module `init()`), and then call
+/// [`set_query_threads`] with the same `n`; until then nothing runs on the pool
+/// and [`reach_parallel`] would run on the calling thread alone. Backed by Web
+/// Workers + `SharedArrayBuffer`, so the page must be cross-origin isolated
+/// (COOP/COEP).
 #[cfg(feature = "threads")]
 pub use wasm_bindgen_rayon::init_thread_pool;
+
+/// How many threads a grouped query may use, once the pool of that size is up
+/// (`await initThreadPool(n)` first: the engine then waits for workers that
+/// must exist). `1` turns the fan-out off again. Process-wide, like the pool.
+/// The rows a query returns do not depend on it.
+#[cfg(feature = "threads")]
+#[wasm_bindgen]
+pub fn set_query_threads(n: u32) -> Result<(), JsValue> {
+    if !(1..=64).contains(&n) {
+        return Err(js_error(format!("set_query_threads: {n} is not in 1..=64")));
+    }
+    rete_core::query::set_query_threads(n as usize);
+    Ok(())
+}
+
+/// How many threads a grouped query may use now (1 = one thread): see
+/// [`set_query_threads`].
+#[cfg(feature = "threads")]
+#[wasm_bindgen]
+pub fn query_threads() -> u32 {
+    rete_core::query::query_threads() as u32
+}
+
+/// Grouped queries (subqueries included) answered on several threads so far in
+/// this instance. A counter for a host that wants to know whether a query
+/// really took the threaded path.
+#[cfg(feature = "threads")]
+#[wasm_bindgen]
+pub fn sharded_queries() -> f64 {
+    rete_core::query::sharded_queries() as f64
+}
 
 /// Multi-source transitive reachability run on **real browser threads** via
 /// `wasm-bindgen-rayon` — the threaded twin of [`reach`]. Same arguments, same
@@ -4241,7 +4868,8 @@ pub use wasm_bindgen_rayon::init_thread_pool;
 /// instead of the serial loop. Use it to benchmark the 14× batch-reachability
 /// workload against [`reach`] in the browser.
 ///
-/// Requires `await initThreadPool(navigator.hardwareConcurrency)` first.
+/// Requires `await initThreadPool(n)` first; without a pool the tasks run on
+/// the calling thread.
 #[cfg(feature = "threads")]
 #[wasm_bindgen]
 pub fn reach_parallel(
@@ -4647,8 +5275,9 @@ fn unescape_nt(s: &str) -> String {
 
 fn open(bytes: &[u8]) -> Result<Rete, JsValue> {
     let mut rete = Rete::open(bytes).map_err(err)?;
-    // SERVICE blocks federate to remote SPARQL endpoints over sync XHR.
-    rete.set_service_client(Box::new(XhrServiceClient));
+    // SERVICE blocks federate to remote SPARQL endpoints over sync XHR, or to
+    // `.rete` files over the range reader.
+    rete.set_service_client(service_client());
     Ok(rete)
 }
 

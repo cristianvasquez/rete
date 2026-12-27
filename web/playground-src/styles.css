@@ -1903,6 +1903,18 @@ body.cardfocus-open { overflow: hidden; }
   border-radius: 50%;
 }
 .fed-chip .fed-x:hover { color: #b4453a; background: rgba(180,69,58,.1); }
+.fed-chip .fed-svc {
+  border: 1px solid var(--line);
+  background: none;
+  cursor: pointer;
+  color: var(--muted, #6b7c76);
+  font-size: 9.5px;
+  letter-spacing: .03em;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+}
+.fed-chip .fed-svc:hover { color: var(--on-accent); background: var(--accent-dark); border-color: var(--accent-dark); }
 /* cross-source join: dry-run "Plan" button + the plan output */
 .fed-plan { border: 1px solid var(--line); background: var(--side); color: var(--ink); border-radius: 6px; padding: 2px 8px; font-size: 11.5px; cursor: pointer; }
 .fed-plan:hover { background: var(--accent-dark); color: var(--on-accent); border-color: var(--accent-dark); }
@@ -2674,7 +2686,9 @@ th .coltype.coltype-on {
 .ds-sidebar-list { display: grid; gap: 3px; }
 .ds-side-item {
   display: grid;
-  grid-template-columns: 26px 1fr auto auto;
+  /* Each row is its own grid, so the format and size columns are fixed widths:
+     auto would size them per row and the chips would not line up. */
+  grid-template-columns: 26px minmax(0, 1fr) 36px 82px auto;
   align-items: center;
   gap: 8px;
   width: 100%;
@@ -2695,6 +2709,7 @@ th .coltype.coltype-on {
 .ds-side-ico { font-size: 17px; line-height: 1; text-align: center; }
 .ds-side-name { font-size: 12.5px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ds-side-size {
+  justify-self: end;
   font-size: 10px; font-weight: 700; color: var(--muted); white-space: nowrap;
   background: var(--side); border: 1px solid var(--line); border-radius: 999px; padding: 2px 7px;
 }
@@ -2706,8 +2721,24 @@ th .coltype.coltype-on {
 .ds-side-size.sz-lg { color: #9a4a16; background: var(--tint-red); border-color: var(--tint-red-border); } /* 1–5 GB   */
 .ds-side-size.sz-xl { color: var(--bad); background: var(--tint-red); border-color: var(--tint-red-border); } /* ≥ 5 GB   */
 
+/* The file format (header byte 4). 0x09 stands out, 0x08 stays quiet, and the
+   older generations (0x05–0x07) are amber: they still read, but are due a rebuild. */
+.ds-side-fmt, .ds-tag.fmt {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.ds-side-fmt {
+  justify-self: center;
+  font-size: 10px; font-weight: 700; white-space: nowrap; color: var(--muted);
+  background: var(--side); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px;
+}
+.ds-side-fmt.fmt-new, .ds-tag.fmt.fmt-new { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
+.ds-side-fmt.fmt-old, .ds-tag.fmt.fmt-old { color: #8a5a00; background: var(--tint-amber); border-color: var(--tint-amber-border); }
+.ds-tag.fmt.fmt-cur { color: var(--muted); background: var(--surface); }
+/* Unknown format: the span keeps its grid column but draws nothing. */
+.ds-side-fmt:empty { border: 0; padding: 0; background: none; }
+
 /* ⚡ shortcut: load this dataset straight into lazy (remote-range) mode. Subtle by
-   default, full-strength on hover; lives in the row's 4th grid column. */
+   default, full-strength on hover; lives in the row's last grid column. */
 .ds-side-load {
   font-size: 11px; font-weight: 700; line-height: 1; color: var(--accent-dark);
   background: var(--surface); border: 1px solid var(--line); border-radius: 999px;
@@ -3313,6 +3344,9 @@ th .coltype.coltype-on {
 .rc-lbl { display: block; font-weight: 600; font-size: 12.5px; margin-bottom: 5px; }
 .rc-input { width: 100%; max-width: 100%; box-sizing: border-box; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); font-family: "Cascadia Mono", "SF Mono", Consolas, ui-monospace, monospace; font-size: 12.5px; }
 .rc-num { width: 4.2em; max-width: 100%; box-sizing: border-box; }
+.limits-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(13em, 1fr)); gap: 8px 14px; }
+.limits-grid .rc-num { width: 7em; }
+.err-action { margin-top: 8px; }
 /* Storage summary: usage bar + per-category breakdown. */
 .stg-bar { height: 8px; border-radius: 5px; background: var(--line); overflow: hidden; margin: 2px 0 7px; }
 .stg-bar > span { display: block; height: 100%; min-width: 2px; background: var(--accent); border-radius: 5px; transition: width .4s ease; }
@@ -3788,8 +3822,28 @@ td.lit { color: var(--ink); }
   animation: imgspin .8s linear infinite;
 }
 .img-wrap.img-done { min-height: 0; background: none; }
+/* A file stored in the graph (fn:blobRef): a box the size of a thumbnail until
+   its bytes arrive, a spinner while they do, then the file's own cell. */
+.blob-wait {
+  position: relative; display: flex; align-items: flex-end; justify-content: center;
+  width: 128px; height: 104px; padding-bottom: 6px; box-sizing: border-box;
+  border-radius: 8px; background: var(--side); color: var(--muted); font-size: 10px;
+}
+.rcard .cf-v .blob-wait { width: 100%; height: 160px; }
+.blob-reading .blob-wait::after {
+  content: ""; position: absolute; left: 50%; top: 50%; width: 22px; height: 22px;
+  margin: -17px 0 0 -11px; border-radius: 50%;
+  border: 2.5px solid var(--line); border-top-color: var(--accent);
+  animation: imgspin .8s linear infinite;
+}
+.blob-failed .blob-wait { align-items: center; }
 @keyframes imgspin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .img-wrap:not(.img-done)::after { animation-duration: 2s; } }
+/* A JPEG XL the browser cannot draw: the page decodes it with jxl-oxide, which takes a moment. */
+.img-wrap.jxl-decoding::before {
+  content: "decoding JPEG XL…"; position: absolute; left: 0; right: 0; top: calc(50% + 18px);
+  text-align: center; font-size: 11px; color: var(--muted);
+}
 /* In-page image lightbox (click a photo). Click the image again = 2x magnify. */
 .img-lb { position: fixed; inset: 0; z-index: 80; background: rgba(20,28,25,.82); display: flex; flex-direction: column; }
 .img-lb.hidden { display: none; }
@@ -3950,6 +4004,9 @@ a.card-chip-iri:hover { border-color: var(--accent); }
    body.lang-cypher on, and each language's own parts carry data-lang. */
 body:not(.lang-cypher) [data-lang="cypher"] { display: none !important; }
 body.lang-cypher [data-lang="sparql"] { display: none !important; }
+/* GQL is the same panel in a third language, with the same parts (.cy-*). */
+body:not(.lang-gql) [data-lang="gql"] { display: none !important; }
+body.lang-gql [data-lang="sparql"] { display: none !important; }
 .cy-names { display: grid; gap: 5px; margin: 8px 0 0; font-size: 12px; }
 .cy-names:empty { display: none; }
 .cy-names-row { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; min-width: 0; }

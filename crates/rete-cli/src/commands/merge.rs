@@ -233,6 +233,12 @@ pub(crate) fn merge_cmd(
     // What the walk will read, for `--progress`: every input's statements.
     let mut statements = 0u64;
     let mut named = false;
+    // Inputs with a blob section: their stored files are read back as the
+    // base64 literals they stand for, so the merge keeps every one, inline.
+    let mut blob_inputs = Vec::new();
+    // Sealed inputs: merge reads their values with the keys given and seals the
+    // merged file again, under the same plan (slots, keys, sealed predicates).
+    let mut seal_plan: Option<rete_core::seal::SealPlan> = None;
     for path in inputs {
         let rete = open_input(path, share)?;
         statements += rete.header().quad_count;
@@ -241,7 +247,37 @@ pub(crate) fn merge_cmd(
         label_index |= rete.has_label_index();
         label_index_named |=
             rete.has_label_index() && crate::commands::buildinfo::label_index_covers_named(path);
+        if rete.dictionary().blobs().is_some() {
+            blob_inputs.push(path.as_str());
+        }
+        if let Some(p) = crate::commands::seal::plan_of_file(&rete, path, "merge")? {
+            if seal_plan.as_ref().is_some_and(|first| *first != p) {
+                anyhow::bail!(
+                    "merge: the sealed inputs have different seal plans (their slots, keys, sealed predicates or base64 slot differ); merge sealed inputs of one plan"
+                );
+            }
+            if let Some(k) = p.first_key() {
+                rec.key_inputs(k);
+            }
+            seal_plan = Some(p);
+        }
     }
+    if !blob_inputs.is_empty() {
+        eprintln!(
+            "merge: {} store files in a blob section; the merged file keeps them as \
+             xsd:base64Binary literals in its dictionary, without a blob section",
+            blob_inputs.join(", ")
+        );
+    }
+    if seal_plan.is_some() {
+        eprintln!(
+            "merge: sealed inputs are read with their keys and the merged file is sealed again under the same plan: \
+the same predicates and base64 values of every input are sealed"
+        );
+    }
+    // One plan per command, kept for the life of the process (see `BuildSections`).
+    let seal_static: Option<&'static rete_core::seal::SealPlan> =
+        seal_plan.clone().map(|p| &*Box::leak(Box::new(p)));
 
     // The inputs' own cards are not carried (see the module docs): say so when
     // one of them has curated fields that the merged file will not.
@@ -278,6 +314,12 @@ pub(crate) fn merge_cmd(
             label_index_named,
             schema: true,
             derive_iris: true,
+            blobs: None,
+            seal: seal_static,
+            spatial_index: false,
+            vector_index: None,
+            blobs_dir: None,
+            csr: None,
         },
         perms,
         graphs,
@@ -383,6 +425,7 @@ pub(crate) fn merge_cmd(
         },
         &out_path,
         rete_core::extbuild::ExternalBuildOptions {
+            resume: None,
             memory_budget: budget,
             tmp_dir: tmp_dir.map(std::path::PathBuf::from),
             // The card, when asked for, is derived from the merged sections
@@ -402,6 +445,14 @@ pub(crate) fn merge_cmd(
             derive: Some(rete_core::derived::DeriveOpts::default()),
             pyramid: None,
             types_pyramid: false,
+            // The inputs' stored files come back inline (see above); sealed ones
+            // are sealed again, with every other base64Binary literal.
+            blobs: None,
+            seal: seal_plan,
+            spatial_index: false,
+            vector_index: None,
+            blobs_dir: None,
+            csr: None,
         },
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;

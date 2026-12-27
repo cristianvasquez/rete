@@ -51,18 +51,6 @@ if ! grep -q "path = 'rete-core'" "$STAGE/rete/src/rust/Cargo.toml" ||
     exit 1
 fi
 
-# The patched spargebra (vendor/spargebra, selected with [patch.crates-io]) is
-# also outside the package: embed it at src/rust/spargebra and re-point the
-# patch. Not at src/rust/vendor, which .Rbuildignore excludes.
-cp -a "$ROOT/vendor/spargebra" "$STAGE/rete/src/rust/spargebra"
-rm -f "$STAGE/rete/src/rust/spargebra/Cargo.toml.orig"
-sed -i 's|path = "../../../../vendor/spargebra"|path = "spargebra"|' \
-    "$STAGE/rete/src/rust/Cargo.toml"
-if ! grep -q 'spargebra = { path = "spargebra" }' "$STAGE/rete/src/rust/Cargo.toml"; then
-    echo "ERROR: failed to re-point the spargebra patch" >&2
-    exit 1
-fi
-
 if [ "$VENDOR" = "--vendor" ]; then
     echo "=== vendoring registry crates for offline builds ==="
     (cd "$STAGE/rete/src/rust" && cargo vendor --locked ../vendor-src >/dev/null 2>vendor.log) || {

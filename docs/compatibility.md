@@ -2,6 +2,32 @@
 
 ## Stable `.rete` file compatibility
 
+### Format `0x09` (opt-in: subjects by shape)
+
+`rete build` and `rete convert` write `0x09` only when asked
+([SPEC §4.13](SPEC.md#413-format-0x09-shape-columnar-subjects-and-triple-term-string-elision)).
+`--subject-layout shape` stores the default graph's subjects by shape, in columns,
+with three index orders, or two with `--permutations 2`;
+`--elide-triple-term-strings` also writes `0x09`. A plain build still writes `0x08`.
+The 0.9.0 reader reads `0x05` to `0x09`; **readers up to 0.8.1 cannot read `0x09`**:
+they refuse it by name (`unsupported .rete format 0x09; this Rete build reads
+0x05..=0x08`).
+
+- **The new `0x08` sections are not a format change.** `--typed-values`,
+  `--spatial-index`, `--vector-index`, `--csr` and structured triple terms add sections
+  to a `0x08` file and set no flag bit. A reader before 0.9.0 skips them and answers
+  from the rest of the file, as before.
+- **`--dict-codec fsst` needs a 0.9.0 reader.** It keeps format `0x08` but writes
+  dictionary codec `2`, which a reader before 0.9.0 stops on (`unknown codec: 2`).
+- **Publish after the readers**, as below: convert a catalog file to `0x09` only once
+  every engine that reads it is on 0.9.0.
+- **Check `0x09` files that 0.9.0 converted side by side.** In 0.9.0, two `rete convert
+  --subject-layout shape` runs at once into one folder shared a scratch file, and one
+  could end with exit 0 and a corrupt file. `rete verify` tells; 0.9.1 gives each run
+  its own. A file converted alone is fine.
+- **Over HTTP, read `0x09` with 0.9.1.** The 0.9.0 reader answers a join over a remote
+  `0x09` file correctly but with up to twice the requests of the same graph in `0x08`.
+
 ### Format `0x08` (generation 2, the dictionary order)
 
 Every writer now writes format byte `0x08` ([SPEC §4.11](SPEC.md#411-format-0x08-and-compatibility)):
@@ -35,6 +61,23 @@ name (`unsupported .rete format 0x08; this Rete build reads 0x05..=0x07`).
   Most files are not derived (nothing in them reaches 5%), and the dictionary a derived one
   holds is not complete text: tools that read dictionary chunks themselves must go through
   the reader.
+- **Stored files are opt-in and refused by name before 0.8.1.** `rete build --blobs`
+  (0.8.1) moves large `xsd:base64Binary` literals into a blob section
+  ([SPEC §5.4](SPEC.md#54-stored-files-0x08-optional)) and sets header flag bit6. Readers
+  before 0.8.1 refuse such a file rather than return wrong answers; a file built without
+  `--blobs` is read by 0.8.0 as before. See [Files in a .rete](stored-files.md#compatibility).
+- **Sealed values are opt-in and refused by name before 0.9.0.** `rete build --seal-key`
+  ([SPEC §5.5](SPEC.md#55-sealed-values-0x08-optional)) sets header flag bit7, the last
+  free flag bit, and lists the required feature `seal-v1` in the root. Readers before
+  this one refuse such a file by the unknown flag. A reader that knows the flag and not a
+  feature name refuses the file and names the feature, so later features need no new
+  bit. A file built without `--seal-key` is read as before. See
+  [Sealed values](sealed.md#compatibility).
+- **Encrypted files are not a format change.** A `.rete.age` is an age v1 file around an
+  unchanged `.rete` ([SPEC §4.12](SPEC.md#412-whole-file-encryption-age)). A reader that
+  knows nothing of age sees a file that does not start with `RETE` and refuses it; a reader of
+  0.9.0 recognizes it by its first bytes. `age -d` gives the `.rete` back for any reader. See
+  [Encrypted files](encrypted-files.md).
 - **No backward compatibility** is promised before 1.0.0; the catalog is converted in
   step with the readers, and the `0x06` and `0x07` readers go once it is.
 - **Publish after the readers**, as for `0x06` and `0x07`: a catalog file is converted
@@ -406,20 +449,24 @@ each:
 | | RDF-star `<< s p o >>` | RDF 1.2 `<<( s p o )>>` |
 | --- | --- | --- |
 | N-Triples / N-Quads **in** | yes | yes (always — that reader is rete's own) |
-| Turtle / TriG **in** | `rete build --quoted-triple-syntax rdf-star` (**default**) | `--quoted-triple-syntax rdf12` |
+| Turtle / TriG **in** | `rete build --quoted-triple-syntax rdf-star` | `--quoted-triple-syntax rdf12` (**default** since 0.8.0) |
 | N-Quads / Turtle / TriG **out** | `rete export --quoted-triple-syntax rdf-star` | `--quoted-triple-syntax rdf12` (**default**) |
-| SPARQL **query** | `<< s p o >>`: a quoted triple, unless the query declares `VERSION "1.2"` | `<<( s p o )>>`: a triple term, always; under `VERSION "1.2"`, `<< s p o >>` is a reified triple (`?r rdf:reifies <<( s p o )>>`) |
+| SPARQL **query / update** | `<< s p o >>` under `--quoted-triple-syntax rdf-star` (or `VERSION "1.1"`): a quoted triple, matching a quoted subject | `<<( s p o )>>`: a triple term, always; `<< s p o >>`, `~ r` and `{| … |}` by default (`rdf12`, or `VERSION "1.2"`): SPARQL 1.2 reifiers, sugar for `?r rdf:reifies <<( s p o )>>` |
 
-The two input defaults look inconsistent and are not: `<<( … )>>` is
-unambiguous, so reading an RDF 1.2 file as RDF-star fails loudly, whereas
-reading an RDF-star file as RDF 1.2 succeeds with a *different graph*. The
-export default optimises for who can read the dump; the input default optimises
-for not silently changing what a file means. Composing the two makes rete a
+Both directions now default to RDF 1.2, and queries and updates are read the
+same way as the files they run on: before 0.8.0 the input default was
+`rdf-star`, because `<<( … )>>` is unambiguous but `<< s p o >>` is not: an
+RDF-star file read as RDF 1.2 *parses*, with a different graph. The default
+changed anyway, so rete warns instead: a Turtle/TriG input that uses
+`<< s p o >>`, has no `VERSION "1.2"` directive, and was read without the flag
+gets one warning on stderr naming `--quoted-triple-syntax rdf-star` (see
+[`rete build`](cli.md#quoted-triple-syntax-on-input)). To keep the old reading,
+pass `--quoted-triple-syntax rdf-star`. Composing the two flags makes rete a
 **translator** between the RDF-star and RDF 1.2 worlds — see
 [Triple-store interop](interop.md#rete-as-a-translator-between-the-two-worlds).
 
 **RDF 1.2 reification is supported on input**, and needed no storage change:
-under `--quoted-triple-syntax rdf12` the Turtle/TriG reader takes `rdf:reifies`,
+under `--quoted-triple-syntax rdf12` (the default) the Turtle/TriG reader takes `rdf:reifies`,
 the `<< s p o >>` *reifier* form and Turtle-1.2 **annotation syntax**
 (`{| … |}`), all of which expand to ordinary statements — a blank node, an IRI
 and a term — that rete has always stored and SPARQL has always queried. rete's
@@ -429,14 +476,18 @@ an exported quoted triple comes back as `<<( s p o )>>`, not as
 `_:r rdf:reifies …`.)
 
 **Base-direction language strings** (`"…"@lang--dir`, RDF 1.2's
-`rdf:dirLangString`) are modelled — `DATATYPE` reports `rdf:dirLangString` and
-`LANG` returns the language subtag — and a leading SPARQL 1.2 `VERSION "1.2"`
-declaration is accepted (it switches `<< … >>` in the query to the SPARQL 1.2
-reified triple; see [SPARQL 1.2 triple terms](sparql.md#rdf-star)); `--quoted-triple-syntax rdf12` is also what lets the
-Turtle reader *parse* the `@lang--dir` form. Not yet: the new SPARQL 1.2
-direction *functions* (`LANGDIR`…). The RDF 1.2 Turtle/TriG reader runs in the
-browser too: the in-browser builder's **Quoted triples: RDF 1.2** choice reads
-it, beside RDF-star Turtle/TriG and both N-Triples/N-Quads surfaces.
+`rdf:dirLangString`) are modelled: `DATATYPE` reports `rdf:dirLangString`,
+`LANG` returns the language tag without the direction, and the SPARQL 1.2
+functions `LANGDIR`, `hasLANG`, `hasLANGDIR` and `STRLANGDIR` exist. SPARQL
+results write the direction as `"xml:lang": "ar", "its:dir": "rtl"` and a triple
+term as `{"type":"triple", …}`. `--quoted-triple-syntax rdf12` is also what lets
+the Turtle reader *parse* the `@lang--dir` form; RDF/XML 1.2
+(`rdf:parseType="Triple"`, `its:dir`, `rdf:version`) is read too. The RDF 1.2
+Turtle/TriG reader runs in the browser too: the in-browser builder's **Quoted
+triples** choice defaults to RDF 1.2 and offers RDF-star beside it; both
+N-Triples/N-Quads surfaces are always read. A `VERSION "1.1"` line at the top of
+a query is how the browser (and any client without the option) asks for the
+RDF-star reading; see [SPARQL 1.2 and RDF-star](sparql.md#rdf-star).
 
 **Current limits (not RDF-incompatible, just unimplemented):** OWL/XML and
 Functional Syntax need an external convert-to-RDF step (above); and there is no
@@ -498,8 +549,15 @@ are not implemented.
 
 ## Could it speak Cypher too?
 
-`rete cypher` provides a read-only prototype that translates a small Cypher
-subset to SPARQL. It is not full openCypher, and the data models differ.
+Read-only GQL (ISO/IEC 39075, the standard form of Cypher's `MATCH`) runs in
+the CLI (`rete gql`), the Python, JavaScript, R and Java clients, the Claude
+Desktop extension, rete-server and the playground. It is translated to SPARQL,
+and its bare names are looked up in the file. See [GQL](gql.md).
+
+`rete cypher` is the older prototype. It translates a small Cypher subset to
+SPARQL, with names mapped to `--base` + name on the command line and looked up
+in the dataset's schema in the playground's Cypher tab, by the same routine
+GQL uses. It is not full openCypher, and the data models differ.
 
 Cypher targets the **labeled property graph (LPG)** model (Neo4j): nodes and
 relationships both carry a label and arbitrary key/value *properties*. RDF is a

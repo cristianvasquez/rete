@@ -34,8 +34,10 @@ drawings MoMA holds, the names were traced back onto the photograph of the
 sheet, so each one sits where Lombardi wrote it and the photograph lies behind
 the redrawing. A slider fades between the two: all the way to *photograph* and
 only his own hand is left, with every name still clickable. The other 37 sheets
-keep an automatic layout (the Banco Nazionale del Lavoro drawing is three
-metres wide and its photograph is too small to read).
+are arranged in his style, by rules measured on the 14 traced ones: every line
+a gentle arc, uneven angles where lines meet, year markers on one dated row,
+and about the same filled area whatever the number of names. This is not where
+he put the names, so no photograph goes behind them.
 
 On those sheets the arcs are his too: for each drawn line a curve was fitted to
 the pencil in the photograph, a circular arc where he used the compass and a
@@ -43,6 +45,12 @@ Bézier where he did not, so the redrawing bends the way the drawing does. An
 arc whose line could not be found keeps a plain rule (it turns about the middle
 of the sheet). Institutions are circled and arrowheads are solid, as he inked
 them, and the paper takes the colour of the sheet it stands for.
+
+Each name is broken into lines where he broke it, read off the photograph
+(970 of the 1,018 traced names; the rest are blank numbered circles). The
+other sheets follow what those breaks show: a person's last name on a line of
+its own (209 of 224 two-word names), a company a word to a line in its circle,
+with a link word such as *of* kept on the line before.
 
 Zoom with the wheel or a pinch, double-click, the `+` `−` `0` keys or the
 buttons; drag to pan.

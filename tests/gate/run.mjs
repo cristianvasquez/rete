@@ -152,6 +152,57 @@ function g0() {
       String(e.stderr || e.stdout || e).slice(-160));
   }
 
+  // The blob section from the browser engine's builds (`blobs` argument).
+  try {
+    const out = execSync(`node ${ROOT}/tests/gate/checks/check_wasm_blobs.mjs`, { encoding: "utf8" });
+    const verdict = lastJson(out);
+    const ok = verdict && verdict.verdict === "PASS";
+    record("G0", "browser engine builds store files in the blob section when asked", ok,
+      ok ? "" : (verdict ? JSON.stringify(verdict.failures || verdict).slice(0, 160) : out.slice(-160)));
+  } catch (e) {
+    record("G0", "browser engine builds store files in the blob section when asked", false,
+      String(e.stderr || e.stdout || e).slice(-160));
+  }
+
+  // Sealed values from the browser engine (`seal_key` argument, `keys` on Graph).
+  try {
+    const out = execSync(`node ${ROOT}/tests/gate/checks/check_wasm_sealed.mjs`, { encoding: "utf8" });
+    const verdict = lastJson(out);
+    const ok = verdict && verdict.verdict === "PASS";
+    record("G0", "browser engine seals values, opens them per graph with a key, and raises on a bad item", ok,
+      ok ? "" : (verdict ? JSON.stringify(verdict.failures || verdict).slice(0, 160) : out.slice(-160)));
+  } catch (e) {
+    record("G0", "browser engine seals values, opens them per graph with a key, and raises on a bad item", false,
+      String(e.stderr || e.stdout || e).slice(-160));
+  }
+
+  // Sealed literals from the browser engine (a plan: keys per slot, predicates,
+  // base64 slot): no key, one key, all keys; constants, FILTER and ORDER BY.
+  try {
+    const out = execSync(`node ${ROOT}/tests/gate/checks/check_wasm_sealed_literals.mjs`, { encoding: "utf8" });
+    const verdict = lastJson(out);
+    const ok = verdict && verdict.verdict === "PASS";
+    record("G0", "browser engine seals the values of chosen predicates under several keys and reads them back", ok,
+      ok ? "" : (verdict ? JSON.stringify(verdict.failures || verdict).slice(0, 160) : out.slice(-160)));
+  } catch (e) {
+    record("G0", "browser engine seals the values of chosen predicates under several keys and reads them back", false,
+      String(e.stderr || e.stdout || e).slice(-160));
+  }
+
+  // Whole-file encryption: an age-encrypted `.rete.age` opens with its identity,
+  // in memory and over ranges, and answers like the plain file; without the
+  // identity the open throws, naming the reason.
+  try {
+    const out = execSync(`node ${ROOT}/tests/gate/checks/check_wasm_age.mjs`, { encoding: "utf8" });
+    const verdict = lastJson(out);
+    const ok = verdict && verdict.verdict === "PASS";
+    record("G0", "browser engine opens an age-encrypted file with its identity, and names the reason without it", ok,
+      ok ? "" : (verdict ? JSON.stringify(verdict.failures || verdict).slice(0, 160) : out.slice(-160)));
+  } catch (e) {
+    record("G0", "browser engine opens an age-encrypted file with its identity, and names the reason without it", false,
+      String(e.stderr || e.stdout || e).slice(-160));
+  }
+
   // The asyncify glue must normalize every wasm pointer it dereferences: above
   // 2 GiB an `i32` import arrives sign-extended and `mem.set` throws. The browser
   // matrix cannot see this — its async check runs a small dataset, and the bug
@@ -194,6 +245,19 @@ function g0() {
     );
   } catch (e) {
     record("G0", "yasgui.html embeds this build's engine and a reproducible stamp", false,
+      String(e.stderr || e.stdout || e).slice(-200));
+  }
+  try {
+    const out = execSync(`node ${ROOT}/tests/gate/checks/test_parse_term.mjs`, { encoding: "utf8" });
+    const verdict = lastJson(out);
+    record(
+      "G0",
+      "result cells read N-Triples terms the same way, and a literal of megabytes without a stack overflow",
+      verdict && verdict.verdict === "PASS",
+      verdict && verdict.verdict === "PASS" ? `${verdict.cases} cases` : out.slice(-200),
+    );
+  } catch (e) {
+    record("G0", "result cells read N-Triples terms the same way, and a literal of megabytes without a stack overflow", false,
       String(e.stderr || e.stdout || e).slice(-200));
   }
   try {
@@ -307,6 +371,18 @@ function g0() {
     });
     record("G0", `catalog examples declared prefixes (${checked})`, bad.length === 0, bad.slice(0, 3).join(" "));
   } catch (e) { record("G0", "catalog examples declared prefixes", false, String(e).slice(0, 120)); }
+  // Every catalog dataset declares its file format (header byte 4), which the
+  // dataset browser shows as a tag. Offline half: present and in range.
+  // Network half (the value vs the header served): check_dataset_catalog.py.
+  try {
+    const src = fs.readFileSync(`${ROOT}/web/playground-src/catalog.js`, "utf8");
+    const w = {}; new Function("window", src)(w);
+    const ds = (w.RETE_PLAYGROUND_CATALOG || {}).datasets || [];
+    const bad = ds.filter((d) => !(Number.isInteger(d.format) && d.format >= 5 && d.format <= 9))
+      .map((d) => `${d.key}: ${JSON.stringify(d.format)}`);
+    record("G0", `catalog datasets declare their format (${ds.length})`, ds.length > 0 && bad.length === 0,
+      bad.length ? `no format 5..9 on ${bad.slice(0, 3).join(", ")} — add the file's header byte` : "");
+  } catch (e) { record("G0", "catalog datasets declare their format", false, String(e).slice(0, 120)); }
   // A full-text index is OPT-IN at build time, so the catalog's prose and the
   // file's sections drift silently (CONTAINS still answers — by full scan).
   // `boe` and `memoria` advertised an index their published files never had.
@@ -457,19 +533,24 @@ async function g1(port) {
 // ---------- G2 browser matrix ----------
 const G2 = [
   ["check_rich_media_cells", "rich media renderers + desktop card carousel", 120000, false],
+  ["check_embedded_media", "a photo and a GLB stored in the file (base64 → data: URI) render from one blob: URL each, with no data: URI left in the DOM", 120000, false],
+  ["check_blob_cells", "a cell holding fn:blobRef reads its stored file by one exact range request when it comes into view (photo, GLB; table and cards), rows out of view read nothing, a file read once is not read again", 120000, false],
+  ["check_jxl_cells", "JPEG XL cells: the browser's decoder, else jxl-oxide fetched on first need and SHA-256 checked; a tampered decoder is refused", 120000, false],
   ["check_version_picker", "production + automatic PR preview selector", 90000, false],
   ["check_diag", "embedded + error diagnostics block", 90000, false],
   ["check_worldcup", "desktop lazy DEFAULT (async) · worldcup ex=0 · live R2", 120000, true],
   ["check_lazy_async", "desktop lazy async-forced · mtg GROUP BY · live R2", 240000, true],
   ["check_sync_read", "desktop lazy SYNC-forced · worldcup squad · live R2", 120000, true],
-  ["check_stream_rows", "streamed rows: a slow remote SELECT shows its first rows while it runs (async + sync reader, Table + Cards), the result replaces them, Cancel keeps them, ORDER BY shows none", 300000, false],
+  ["check_stream_rows", "streamed rows: a slow remote SELECT shows its first rows while it runs (async + sync reader, Table + Cards), later rows are added to the same table or cards and the result goes into them, Cancel keeps them, ORDER BY shows none", 300000, false],
   ["check_ios_default", "iPhone UA → auto sync routing + query runs", 120000, true],
   ["check_settings_mobile", "phone-viewport Settings (no overflow, storage, session)", 120000, false],
   ["check_copy", "clipboard: parse-error Copy-log + share button", 90000, false],
   ["check_url_param", "#url= opens an off-catalog .rete; javascript: refused", 120000, false],
-  ["check_webmcp", "WebMCP: 24 agent tools registered; datasets, queries, tabs, settings, caches and an in-page build work through them; the page follows and logs the calls", 240000, false],
+  ["check_boot_ready", "Run is disabled until the page has opened what its link names; a query run the instant it is enabled answers", 120000, false],
+  ["check_webmcp", "WebMCP: 25 agent tools registered; datasets, queries, tabs, settings, caches and an in-page build work through them; the page follows and logs the calls", 240000, false],
   ["check_sql_mode", "SQL tab: the graph as tables in DuckDB-Wasm, the DuckDB extension's functions and answers, the sql_query tool", 300000, true],
   ["check_cypher", "Cypher tab: schema names + examples per dataset, live SPARQL, runs through the console's outputs, errors say why, deep link + History round-trip", 240000, false],
+  ["check_gql", "GQL tab: schema names + examples per dataset, live SPARQL, a count / ORDER BY / quantified edge run, a name means the same as in the Cypher tab, errors say why, deep link + History round-trip", 240000, false],
   ["check_bim_pair", "BIM pair: the corpus query panel answers, and its WebMCP tools switch project and view and query the corpus", 240000, true],
   // The FZK-Haus browser checks (tests/gate/checks/check_building_*.mjs, 38 of them with the dashboard and the depth check) do not run in CI: the runners have
   // no GPU and the checks need minutes each in software WebGL. They run locally before a PR is sent: tests/gate/run-building.sh (the list and the time limits:
@@ -501,13 +582,15 @@ const G2 = [
   ["check_ontology_docs", "ReSpec-style ontology reference (classes+props+definitions) renders, incl. dblp", 150000, true],
   ["check_map_geo", "embedded GeoSPARQL → Tiles · local PMTiles fixture", 90000, false],
   ["check_service_success", "successful SERVICE join · local SPARQL JSON endpoint", 90000, false],
+  ["check_service_rete", "SERVICE <file.rete> over a lazy and an in-memory dataset, both engines · federated example = SERVICE sibling · strip + SERVICE note · chip button · every fed example has its sibling", 240000, false],
   ["check_builder", "in-browser N-Quads build → open bytes → query Alice", 90000, false],
-  ["check_builder_rdf12", "in-browser build reads RDF 1.2 Turtle + TriG (Quoted triples: RDF 1.2); RDF-star default refuses <<( by name", 150000, false],
+  ["check_builder_rdf12", "in-browser build reads RDF 1.2 Turtle + TriG (Quoted triples: RDF 1.2); RDF 1.2 is the default choice; the RDF-star choice refuses <<( by name", 150000, false],
   ["check_builder_card","in-browser build writes the file's Dataset Card (CLI-identical validation; derived profile + build record absent, not empty)", 150000, false],
   ["check_cache_mode", "whole-file cache persists across reload · zero second read", 120000, false],
   ["check_cache_url", "off-catalog URL cache: size-first consent · zero-network reload + deep link", 240000, false],
   ["check_optional_tabs", "Ask AI + Semantic/RAG initialize without model downloads", 90000, false],
   ["check_local_lazy", "a LOCAL .rete opens through the range reader (both engines) and is never read whole; small files still load whole", 900000, false],
+  ["check_query_limits", "query limits: each of the four trips on an in-memory graph and on a lazy local file (plain and Asyncify engines) as a plain message; the page answers afterwards; agent tools + Settings group honour them", 600000, false],
 ];
 async function g2(port) {
   for (const [name, label, timeout, requiresLiveR2] of G2) {

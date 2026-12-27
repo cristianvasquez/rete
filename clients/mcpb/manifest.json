@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "rete-graphs",
   "display_name": "rete — knowledge graphs",
-  "version": "0.7.11",
+  "version": "0.9.1",
   "description": "Query and build .rete knowledge graphs — locally and over the web, reading only the bytes each query touches.",
   "long_description": "A `.rete` file is a whole RDF knowledge graph in one immutable, range-queryable file. This extension puts the complete engine — compiled to WebAssembly — on your machine, so Claude can:\n\n* **Query your own graphs.** Point it at a folder and every `.rete` in it becomes queryable with SPARQL 1.1. Files are read lazily, byte range by byte range, so a multi-gigabyte graph answers a selective query in megabytes and never has to be loaded into memory. Nothing leaves your machine.\n* **Query the published catalogue.** 60+ public knowledge graphs — legislation, scholarly works, biodiversity, museum collections, historical maps — read the same lazy way over HTTP Range requests, with no server in between.\n* **Build new graphs offline.** Turn Turtle or N-Triples into a real `.rete` file in your own folder, then query it immediately.\n* **Check data quality.** Validate SHACL Core shapes, and reason over ontologies with OWL 2 QL entailment.\n\nEvery answer reports the bytes and requests it actually read.",
   "author": {
@@ -18,7 +18,12 @@
     "entry_point": "server/index.mjs",
     "mcp_config": {
       "command": "node",
-      "args": ["${__dirname}/server/index.mjs", "${user_config.graph_folders}"]
+      "args": ["${__dirname}/server/index.mjs", "${user_config.graph_folders}"],
+      "env": {
+        "RETE_SEAL_KEY_FILE": "${user_config.seal_key_file}",
+        "RETE_AGE_IDENTITY_FILE": "${user_config.age_identity_file}",
+        "RETE_AGE_PASSPHRASE": "${user_config.age_passphrase}"
+      }
     }
   },
   "user_config": {
@@ -28,6 +33,27 @@
       "description": "Folders holding your .rete files. Everything in them can be queried, and new graphs are built here. Leave empty to use only the published catalogue.",
       "multiple": true,
       "required": false
+    },
+    "seal_key_file": {
+      "type": "file",
+      "title": "Seal key file",
+      "description": "A file of seal keys, one per line (64 hex characters; rete keygen --seal writes one). Opens the sealed values of graphs built with --seal-key. Without it those values read as sealed.",
+      "required": false,
+      "sensitive": true
+    },
+    "age_identity_file": {
+      "type": "file",
+      "title": "Age identity file",
+      "description": "An age identity file (AGE-SECRET-KEY-1...; rete keygen --age writes one). Opens encrypted .rete.age files in your graph folders or at a URL.",
+      "required": false,
+      "sensitive": true
+    },
+    "age_passphrase": {
+      "type": "string",
+      "title": "Passphrase",
+      "description": "The passphrase of a .rete.age file that was encrypted to a passphrase.",
+      "required": false,
+      "sensitive": true
     }
   },
   "tools": [
@@ -37,6 +63,7 @@
     { "name": "dataset_schema", "description": "Classes and relations with counts, from the file's baked schema pyramid" },
     { "name": "example_queries", "description": "Runnable SPARQL the dataset ships with" },
     { "name": "sparql_query", "description": "Run SPARQL 1.1, optionally with OWL 2 QL reasoning; a slow query comes back as a job instead of timing out" },
+    { "name": "gql_query", "description": "Run a GQL (ISO graph query language) MATCH … RETURN query; it is translated to SPARQL, shown in the answer" },
     { "name": "start_query", "description": "Start a slow SPARQL query in the background and get its job id" },
     { "name": "query_status", "description": "Wait for a query job and see its progress; the first rows once done" },
     { "name": "query_result", "description": "Page through a query's rows, or save them all to a CSV/TSV/JSON file" },

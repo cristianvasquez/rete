@@ -180,13 +180,23 @@ public final class Rete implements AutoCloseable {
     private final ExportFunction free;
     private final ExportFunction versionFn;
     private final ExportFunction buildFn;
-    private final ExportFunction buildSyntaxFn;
+    private final ExportFunction buildBlobsFn;
+    private final ExportFunction buildSealedFn;
+    private final ExportFunction setCryptoFn;
     private final ExportFunction infoFn;
     /** The {@code flags} bit of the {@code *_opts} query exports that asks for the union default graph. */
     private static final long QUERY_UNION_DEFAULT = 1L;
 
+    /** The {@code flags} bits of {@code rete_federate}. */
+    private static final long FED_UNION_DEFAULT = 1L;
+
+    private static final long FED_ROUTE = 2L;
+    private static final long FED_DISJOINT = 4L;
+
     private final ExportFunction queryFn;
     private final ExportFunction queryOptsFn;
+    private final ExportFunction federateFn;
+    private final ExportFunction gqlFn;
     private final ExportFunction scanFn;
     private final ExportFunction graphsFn;
     private final ExportFunction scanInGraphFn;
@@ -196,6 +206,7 @@ public final class Rete implements AutoCloseable {
     private final ExportFunction handleInfoFn;
     private final ExportFunction handleQueryFn;
     private final ExportFunction handleQueryOptsFn;
+    private final ExportFunction handleGqlFn;
     private final ExportFunction handleGraphsFn;
     private final ExportFunction handleScanInGraphFn;
     private final ExportFunction handleScanQuadsFn;
@@ -224,6 +235,12 @@ public final class Rete implements AutoCloseable {
      */
     private int handle = -1;
 
+    /** The path or URL this engine was opened on; {@code null} for {@link #load()}. */
+    private String sourceName;
+
+    /** What this engine reads its graph with; see {@link OpenOptions}. */
+    private OpenOptions options = OpenOptions.none();
+
     private Rete(Instance instance, RangeFetcher fetcher) {
         this.instance = instance;
         this.fetcher = fetcher;
@@ -232,10 +249,14 @@ public final class Rete implements AutoCloseable {
         this.free = instance.export("rete_free");
         this.versionFn = instance.export("rete_version");
         this.buildFn = instance.export("rete_build");
-        this.buildSyntaxFn = instance.export("rete_build_syntax");
+        this.buildBlobsFn = instance.export("rete_build_blobs");
+        this.buildSealedFn = instance.export("rete_build_sealed");
+        this.setCryptoFn = instance.export("rete_set_crypto");
         this.infoFn = instance.export("rete_info");
         this.queryFn = instance.export("rete_query");
         this.queryOptsFn = instance.export("rete_query_opts");
+        this.federateFn = instance.export("rete_federate");
+        this.gqlFn = instance.export("rete_gql_to_sparql");
         this.scanFn = instance.export("rete_scan");
         this.graphsFn = instance.export("rete_graphs");
         this.scanInGraphFn = instance.export("rete_scan_in_graph");
@@ -245,6 +266,7 @@ public final class Rete implements AutoCloseable {
         this.handleInfoFn = instance.export("rete_handle_info");
         this.handleQueryFn = instance.export("rete_handle_query");
         this.handleQueryOptsFn = instance.export("rete_handle_query_opts");
+        this.handleGqlFn = instance.export("rete_handle_gql_to_sparql");
         this.handleGraphsFn = instance.export("rete_handle_graphs");
         this.handleScanInGraphFn = instance.export("rete_handle_scan_in_graph");
         this.handleScanQuadsFn = instance.export("rete_handle_scan_quads");
@@ -271,9 +293,22 @@ public final class Rete implements AutoCloseable {
      *     built without the engine — see the build instructions in the README)
      */
     public static Rete load() {
+        return load(OpenOptions.none());
+    }
+
+    /**
+     * {@link #load()} for images that need keys: the seal keys of sealed values,
+     * and the identity or passphrase of an age-encrypted image. They apply to
+     * every {@code byte[]} call of this instance.
+     *
+     * @throws IllegalArgumentException if a key or identity is malformed
+     */
+    public static Rete load(OpenOptions options) {
         // The module imports a host range-read function (used only when a file
         // is open); a byte[]-only engine supplies a stub that is never called.
-        return instantiate(RangeFetcher.NO_SOURCE);
+        Rete rete = instantiate(RangeFetcher.NO_SOURCE);
+        rete.applyOptions(options);
+        return rete;
     }
 
     /**
@@ -295,9 +330,24 @@ public final class Rete implements AutoCloseable {
      * @throws ReteException if the file cannot be opened or is not a {@code .rete}
      */
     public static Rete openFile(Path path) {
+        return openFile(path, OpenOptions.none());
+    }
+
+    /**
+     * {@link #openFile(Path)} with keys: seal keys for sealed values, an age
+     * identity or passphrase for a {@code .rete.age} file (read by range, so
+     * only the 64 KiB chunks a query touches are decrypted). See
+     * {@link OpenOptions}.
+     *
+     * @throws ReteException if the file cannot be opened: an age file without
+     *     the identity, a wrong key, a damaged chunk
+     */
+    public static Rete openFile(Path path, OpenOptions options) {
         FileRangeFetcher file = new FileRangeFetcher(path);
         try {
-            return openRanged(file);
+            Rete rete = openRanged(file, options);
+            rete.sourceName = path.toString();
+            return rete;
         } catch (RuntimeException e) {
             file.close();
             throw e;
@@ -313,21 +363,56 @@ public final class Rete implements AutoCloseable {
      * @throws ReteException if the resource cannot be opened
      */
     public static Rete openRemote(URI url) {
-        return openRanged(new HttpRangeFetcher(url));
+        return openRemote(url, OpenOptions.none());
+    }
+
+    /** {@link #openRemote(URI)} with keys; see {@link #openFile(Path, OpenOptions)}. */
+    public static Rete openRemote(URI url, OpenOptions options) {
+        Rete rete = openRanged(new HttpRangeFetcher(url), options);
+        rete.sourceName = url.toString();
+        return rete;
     }
 
     /**
      * The one lazy-open path, shared by {@link #openFile} and {@link #openRemote}
      * — the transport is the only difference between them.
      */
-    private static Rete openRanged(RangeFetcher source) {
+    private static Rete openRanged(RangeFetcher source, OpenOptions options) {
         Rete rete = instantiate(source);
+        rete.applyOptions(options);
         rete.handle = readLe32(rete.readResult(rete.rangedOpenFn.apply(source.length())[0]), 0);
         return rete;
     }
 
+    /** Hand the engine its keys, before it opens anything. */
+    private void applyOptions(OpenOptions options) {
+        if (options == null || options.isEmpty()) {
+            return;
+        }
+        byte[] frame = options.frame();
+        int ptr = writeInput(frame);
+        try {
+            readResult(setCryptoFn.apply(ptr, frame.length)[0]);
+        } catch (ReteException e) {
+            // a malformed key or identity; the message never holds the secret
+            throw new IllegalArgumentException(e.getMessage(), e);
+        } finally {
+            free.apply(ptr, frame.length);
+        }
+        this.options = options;
+    }
+
     /** Instantiate the bundled wasm, supplying the host range-read import. */
     private static Rete instantiate(RangeFetcher fetcher) {
+        return instantiate(fetcher, List.of());
+    }
+
+    /**
+     * {@link #instantiate(RangeFetcher)} for a federation: {@code sources} are
+     * the fetchers the engine reads through {@code rete_host_read_range_source},
+     * by position.
+     */
+    private static Rete instantiate(RangeFetcher fetcher, List<RangeFetcher> sources) {
         WasmModule module = module();
         // The host side of env.rete_host_read_range(offset:i64, len:i32, dest:i32) -> i32:
         // fetch the range and copy it into the module's linear memory at `dest`.
@@ -348,9 +433,33 @@ public final class Rete implements AutoCloseable {
                                 List.of(ValType.I64, ValType.I32, ValType.I32),
                                 List.of(ValType.I32)),
                         readRange);
+        // env.rete_host_read_range_source(source:i32, offset:i64, len:i32, dest:i32) -> i32:
+        // the same, for one of the sources of a federation.
+        WasmFunctionHandle readSource =
+                (Instance inst, long... args) -> {
+                    int source = (int) args[0];
+                    if (source < 0 || source >= sources.size()) {
+                        return new long[] {0};
+                    }
+                    byte[] bytes = sources.get(source).read(args[1], (int) args[2]);
+                    inst.memory().write((int) args[3], bytes);
+                    return new long[] {bytes.length};
+                };
+        HostFunction hostReadSource =
+                new HostFunction(
+                        "env",
+                        "rete_host_read_range_source",
+                        FunctionType.of(
+                                List.of(ValType.I32, ValType.I64, ValType.I32, ValType.I32),
+                                List.of(ValType.I32)),
+                        readSource);
         Instance.Builder builder =
                 Instance.builder(module)
-                        .withImportValues(ImportValues.builder().addFunction(hostRead).build());
+                        .withImportValues(
+                                ImportValues.builder()
+                                        .addFunction(hostRead)
+                                        .addFunction(hostReadSource)
+                                        .build());
         Function<Instance, Machine> machineFactory = machineFactory(module);
         if (machineFactory != null) {
             builder = builder.withMachineFactory(machineFactory);
@@ -474,12 +583,13 @@ public final class Rete implements AutoCloseable {
      * {@code << … >>}: the {@code rete build --quoted-triple-syntax} values.
      *
      * <ul>
-     *   <li>{@code "rdf-star"} (or {@code ""}): {@code << s p o >>} is a quoted
-     *       triple. The same bytes as {@link #build(String, String)}.</li>
-     *   <li>{@code "rdf12"}: the RDF 1.2 reader. {@code <<( s p o )>>} is a
-     *       triple term, {@code << s p o >>} a reifier (a blank node that
+     *   <li>{@code "rdf12"} (or {@code ""}): the RDF 1.2 reader. {@code <<( s p o )>>}
+     *       is a triple term, {@code << s p o >>} a reifier (a blank node that
      *       {@code rdf:reifies} the triple term), {@code {| … |}} an
-     *       annotation, {@code "…"@lang--dir} a directional literal.</li>
+     *       annotation, {@code "…"@lang--dir} a directional literal. The same
+     *       bytes as {@link #build(String, String)}.</li>
+     *   <li>{@code "rdf-star"}: {@code << s p o >>} is a quoted triple, which is
+     *       what releases before 0.8 read by default.</li>
      * </ul>
      *
      * <p>The same Turtle file is a different graph under each, and nothing in
@@ -488,7 +598,7 @@ public final class Rete implements AutoCloseable {
      *
      * @param rdf    the RDF source text
      * @param format {@code "nt"}, {@code "nq"}, {@code "ttl"} or {@code "trig"}
-     * @param quotedTripleSyntax {@code "rdf-star"}, {@code "rdf12"} or {@code ""}
+     * @param quotedTripleSyntax {@code "rdf12"}, {@code "rdf-star"} or {@code ""}
      * @return the raw {@code .rete} file bytes
      * @throws ReteException if the RDF cannot be parsed, is empty, or the
      *     syntax is not one of the values above
@@ -499,23 +609,92 @@ public final class Rete implements AutoCloseable {
 
     /** {@link #build(String, String, String)} for input held as bytes; see {@link #build(byte[], String)}. */
     public byte[] build(byte[] rdf, String format, String quotedTripleSyntax) {
+        return build(rdf, format, quotedTripleSyntax, 0L);
+    }
+
+    /** The default threshold of {@link #build(String, String, String, long)}: 16 KiB, as {@code rete build --blobs}. */
+    public static final long DEFAULT_BLOBS_MIN = 16384L;
+
+    /**
+     * {@link #build(String, String, String)} that stores files inside the
+     * {@code .rete}, as {@code rete build --blobs[=MIN]} does: every
+     * {@code xsd:base64Binary} literal of at least {@code blobsMin} decoded
+     * bytes goes into a blob section, raw and once per content, instead of the
+     * dictionary. Query answers are the same literals; {@code fn:blobSize},
+     * {@code fn:blobType} and {@code fn:blobRef} describe the stored file.
+     * Readers before 0.8.1 refuse such a file.
+     *
+     * @param blobsMin the threshold in bytes, from 1 to 4294967295, or
+     *     {@code 0} for no blob section; {@link #DEFAULT_BLOBS_MIN} is the CLI default
+     * @throws IllegalArgumentException if {@code blobsMin} is negative or above 4294967295
+     * @throws ReteException as {@link #build(String, String, String)}
+     */
+    public byte[] build(String rdf, String format, String quotedTripleSyntax, long blobsMin) {
+        return build(rdf.getBytes(StandardCharsets.UTF_8), format, quotedTripleSyntax, blobsMin);
+    }
+
+    /** {@link #build(String, String, String, long)} for input held as bytes. */
+    public byte[] build(byte[] rdf, String format, String quotedTripleSyntax, long blobsMin) {
+        return build(rdf, format, quotedTripleSyntax, blobsMin, (String) null);
+    }
+
+    /**
+     * {@link #build(String, String, String, long)} that seals every canonical
+     * {@code xsd:base64Binary} object, whatever its size, under a seal key, as
+     * {@code rete build --seal-key} does: the bytes are encrypted into the blob
+     * section and the graph keeps a {@code rete:sealed} reference. Read the file
+     * back with {@link OpenOptions#sealKey(String)}. Readers before sealed
+     * values refuse such a file.
+     *
+     * @param sealKeyHex 64 hex characters, or {@code null} to seal nothing
+     * @throws ReteException as {@link #build(String, String, String)}, and if a
+     *     value cannot be sealed (not canonical base64, or inside a quoted
+     *     triple); the message counts them and names the first subject
+     * @throws IllegalArgumentException if the key is not 64 hex characters
+     */
+    public byte[] build(
+            String rdf, String format, String quotedTripleSyntax, long blobsMin, String sealKeyHex) {
+        return build(
+                rdf.getBytes(StandardCharsets.UTF_8),
+                format,
+                quotedTripleSyntax,
+                blobsMin,
+                sealKeyHex);
+    }
+
+    /** {@link #build(String, String, String, long, String)} for input held as bytes. */
+    public byte[] build(
+            byte[] rdf, String format, String quotedTripleSyntax, long blobsMin, String sealKeyHex) {
+        if (sealKeyHex != null && !sealKeyHex.strip().matches("[0-9a-fA-F]{64}")) {
+            throw new IllegalArgumentException("a seal key is 64 hex characters");
+        }
+        if (blobsMin < 0 || blobsMin > 0xFFFF_FFFFL) {
+            throw new IllegalArgumentException(
+                    "blobsMin=" + blobsMin + ": a number of bytes from 1 to 4294967295, or 0 for none");
+        }
         byte[] textBytes = rdf;
         byte[] fmtBytes = format.getBytes(StandardCharsets.UTF_8);
         byte[] synBytes = quotedTripleSyntax.getBytes(StandardCharsets.UTF_8);
+        byte[] keyBytes =
+                sealKeyHex == null ? new byte[0] : sealKeyHex.strip().getBytes(StandardCharsets.UTF_8);
         int textPtr = writeInput(textBytes);
         int fmtPtr = writeInput(fmtBytes);
         int synPtr = writeInput(synBytes);
+        int keyPtr = writeInput(keyBytes);
         try {
             long resultPtr =
-                    buildSyntaxFn.apply(
+                    buildSealedFn.apply(
                             textPtr, textBytes.length,
                             fmtPtr, fmtBytes.length,
-                            synPtr, synBytes.length)[0];
+                            synPtr, synBytes.length,
+                            blobsMin,
+                            keyPtr, keyBytes.length)[0];
             return readResult(resultPtr);
         } finally {
             free.apply(textPtr, textBytes.length);
             free.apply(fmtPtr, fmtBytes.length);
             free.apply(synPtr, synBytes.length);
+            free.apply(keyPtr, keyBytes.length);
         }
     }
 
@@ -578,6 +757,164 @@ public final class Rete implements AutoCloseable {
             free.apply(bytesPtr, reteFile.length);
             free.apply(queryPtr, queryBytes.length);
         }
+    }
+
+    /**
+     * Run one SPARQL query over several open {@code .rete} files and merge the
+     * answers, with {@linkplain FederateOptions#defaults() the default options}.
+     * See {@link #federate(List, String, FederateOptions)}.
+     */
+    public static Federation federate(List<Rete> sources, String sparql) {
+        return federate(sources, sparql, FederateOptions.defaults());
+    }
+
+    /**
+     * Run one SPARQL query over several open {@code .rete} files
+     * ({@link #openFile(Path)} or {@link #openRemote(URI)}) and merge the
+     * answers. It is union federation, with no joins across sources: a SELECT
+     * is the bag of the sources' rows, ASK is true if any source says so,
+     * CONSTRUCT triples are unioned.
+     *
+     * <p>With {@code route} on, a source whose predicates cannot match the
+     * query's is skipped. Over two or more sources the query's {@code ORDER BY},
+     * {@code OFFSET} and {@code LIMIT} apply to the merged rows, and
+     * {@code COUNT}, {@code SUM}, {@code MIN} and {@code MAX} merge ({@code COUNT}
+     * and {@code SUM} only with {@code disjoint}). What cannot merge
+     * ({@code AVG}, {@code GROUP_CONCAT}, {@code HAVING}, an {@code ORDER BY} on an
+     * expression) is refused with the reason. See {@code docs/federation.md}.
+     *
+     * <p>The sources stay open and yours to close; the merge runs in a fresh
+     * engine instance that reads through their files or connections.
+     *
+     * @throws IllegalArgumentException if a source is not an open file or remote
+     * @throws ReteException if the query cannot be federated, a source fails, or a
+     *     limit in {@code options} is run past; nothing is returned in part
+     */
+    public static Federation federate(
+            List<Rete> sources, String sparql, FederateOptions options) {
+        List<RangeFetcher> fetchers = new ArrayList<>();
+        java.io.ByteArrayOutputStream req = new java.io.ByteArrayOutputStream();
+        writeLe32(req, sources.size());
+        for (Rete source : sources) {
+            if (source.handle < 0 || source.sourceName == null) {
+                throw new IllegalArgumentException(
+                        "a federation source must be an open file or remote"
+                                + " (Rete.openFile or Rete.openRemote)");
+            }
+            fetchers.add(source.fetcher);
+            byte[] name = source.sourceName.getBytes(StandardCharsets.UTF_8);
+            writeLe64(req, source.fetcher.length());
+            writeLe32(req, name.length);
+            req.writeBytes(name);
+            // that source's keys: each graph of a federation is read with its own
+            req.writeBytes(source.options.frame());
+        }
+        Rete engine = instantiate(RangeFetcher.NO_SOURCE, fetchers);
+        byte[] reqBytes = req.toByteArray();
+        byte[] queryBytes = sparql.getBytes(StandardCharsets.UTF_8);
+        int reqPtr = engine.writeInput(reqBytes);
+        int queryPtr = engine.writeInput(queryBytes);
+        try {
+            long flags =
+                    (options.unionDefaultGraph() ? FED_UNION_DEFAULT : 0)
+                            | (options.route() ? FED_ROUTE : 0)
+                            | (options.disjoint() ? FED_DISJOINT : 0);
+            byte[] payload =
+                    engine.readResult(
+                            engine.federateFn.apply(
+                                    reqPtr,
+                                    reqBytes.length,
+                                    queryPtr,
+                                    queryBytes.length,
+                                    flags,
+                                    limitArg(options.maxRowsHeld()),
+                                    limitArg(options.maxFetchBytes()),
+                                    limitArg(options.maxResultRows()))[0]);
+            return parseFederation(payload);
+        } finally {
+            engine.free.apply(reqPtr, reqBytes.length);
+            engine.free.apply(queryPtr, queryBytes.length);
+        }
+    }
+
+    /** {@code u64::MAX} (no limit) for a negative option. */
+    private static long limitArg(long limit) {
+        return limit < 0 ? -1L : limit;
+    }
+
+    private static void writeLe32(java.io.ByteArrayOutputStream out, int v) {
+        for (int i = 0; i < 4; i++) {
+            out.write((v >>> (8 * i)) & 0xFF);
+        }
+    }
+
+    private static void writeLe64(java.io.ByteArrayOutputStream out, long v) {
+        for (int i = 0; i < 8; i++) {
+            out.write((int) ((v >>> (8 * i)) & 0xFF));
+        }
+    }
+
+    private static Federation parseFederation(byte[] b) {
+        int at = 0;
+        int envLen = readLe32(b, at);
+        at += 4;
+        String result = new String(b, at, envLen, StandardCharsets.UTF_8);
+        at += envLen;
+        int count = readLe32(b, at);
+        at += 4;
+        List<Federation.SourceReport> reports = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            boolean pruned = b[at] != 0;
+            at += 1;
+            int contributed = readLe32(b, at);
+            at += 4;
+            int nameLen = readLe32(b, at);
+            at += 4;
+            String name = new String(b, at, nameLen, StandardCharsets.UTF_8);
+            at += nameLen;
+            int errLen = readLe32(b, at);
+            at += 4;
+            String error = null;
+            if (errLen != -1) {
+                error = new String(b, at, errLen, StandardCharsets.UTF_8);
+                at += errLen;
+            }
+            reports.add(new Federation.SourceReport(name, pruned, contributed, error));
+        }
+        return new Federation(result, List.copyOf(reports));
+    }
+
+    /**
+     * The SPARQL a GQL (ISO/IEC 39075) read query translates to. Bare names
+     * resolve against the file: a label ({@code :Person}) to one of its
+     * classes, an edge label or a property ({@code :knows}, {@code .name}) to
+     * one of its predicates, by local name; an IRI in backticks is used as
+     * written.
+     *
+     * @throws ReteException on a name the file does not have, or GQL that is
+     *     not supported
+     */
+    public String gqlToSparql(byte[] reteFile, String gql) {
+        byte[] queryBytes = gql.getBytes(StandardCharsets.UTF_8);
+        int bytesPtr = writeInput(reteFile);
+        int queryPtr = writeInput(queryBytes);
+        try {
+            long resultPtr =
+                    gqlFn.apply(bytesPtr, reteFile.length, queryPtr, queryBytes.length)[0];
+            return new String(readResult(resultPtr), StandardCharsets.UTF_8);
+        } finally {
+            free.apply(bytesPtr, reteFile.length);
+            free.apply(queryPtr, queryBytes.length);
+        }
+    }
+
+    /**
+     * Run a GQL read query ({@code MATCH … RETURN …}): {@link
+     * #gqlToSparql(byte[], String)}, then {@link #query(byte[], String)}, so the
+     * result is the same JSON envelope.
+     */
+    public String gql(byte[] reteFile, String gql) {
+        return query(reteFile, gqlToSparql(reteFile, gql));
     }
 
     /**
@@ -807,6 +1144,23 @@ public final class Rete implements AutoCloseable {
         } finally {
             free.apply(qPtr, q.length);
         }
+    }
+
+    /** GQL to SPARQL against the open {@code .rete} (see {@link #gqlToSparql(byte[], String)}). */
+    public String gqlToSparql(String gql) {
+        checkOpen();
+        byte[] q = gql.getBytes(StandardCharsets.UTF_8);
+        int qPtr = writeInput(q);
+        try {
+            return new String(readResult(handleGqlFn.apply(handle, qPtr, q.length)[0]), StandardCharsets.UTF_8);
+        } finally {
+            free.apply(qPtr, q.length);
+        }
+    }
+
+    /** A GQL read query over the open {@code .rete} (see {@link #gql(byte[], String)}). */
+    public String gql(String gql) {
+        return query(gqlToSparql(gql));
     }
 
     /** Named graphs of the open {@code .rete} (see {@link #graphs(byte[])}). */

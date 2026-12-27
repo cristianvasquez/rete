@@ -19,9 +19,12 @@ NULL
 #' (no card); `pyramid_algo` is "louvain", "types", or "none";
 #' `derive_card` opts into the auto-derived card profile;
 #' `quoted_triple_syntax` ("rdf-star" or "rdf12") is how Turtle/TriG
-#' `<< … >>` is read. Internal — users call the documented `rete_build()`.
+#' `<< … >>` is read. `blobs` is the blob section's threshold in bytes
+#' (`rete build --blobs=MIN`), 0 for none. `seal_key` is `rete build
+#' --seal-key` as 64 hex characters, "" for none. Internal — users call the
+#' documented `rete_build()`.
 #' @noRd
-build_dataset <- function(text, format, card_json, pyramid_algo, text_index, derive_card, quoted_triple_syntax) .Call(wrap__build_dataset, text, format, card_json, pyramid_algo, text_index, derive_card, quoted_triple_syntax)
+build_dataset <- function(text, format, card_json, pyramid_algo, text_index, derive_card, quoted_triple_syntax, blobs, seal_key) .Call(wrap__build_dataset, text, format, card_json, pyramid_algo, text_index, derive_card, quoted_triple_syntax, blobs, seal_key)
 
 #' Version of the Rust engine compiled into this package. The package's own
 #' version tracks the binding and shares only the engine's major.minor, so this
@@ -29,15 +32,26 @@ build_dataset <- function(text, format, card_json, pyramid_algo, text_index, der
 #' @export
 engine_version <- function() .Call(wrap__engine_version)
 
+#' Run one SPARQL query over several open graphs and merge the results (union
+#' federation, `rete_core::federate`). `graphs` is a list of `RGraph` pointers,
+#' `names` labels them in the report and in errors. The four limits are numbers
+#' bounding the whole federation; a negative or `NA` one is not set. Returns the
+#' usual JSON envelope plus a `federation` member with the per-source account.
+#' Internal — users call the documented `rete_federate()`.
+#' @noRd
+federate_graphs <- function(graphs, names, query, route, disjoint, union_default, max_rows_held, max_fetch_bytes, timeout, max_result_rows) .Call(wrap__federate_graphs, graphs, names, query, route, disjoint, union_default, max_rows_held, max_fetch_bytes, timeout, max_result_rows)
+
 RGraph <- new.env(parent = emptyenv())
 
-RGraph$from_path <- function(path) .Call(wrap__RGraph__from_path, path)
+RGraph$from_path <- function(path, keys, identity, passphrase) .Call(wrap__RGraph__from_path, path, keys, identity, passphrase)
 
-RGraph$from_url <- function(url) .Call(wrap__RGraph__from_url, url)
+RGraph$from_url <- function(url, keys, identity, passphrase) .Call(wrap__RGraph__from_url, url, keys, identity, passphrase)
 
-RGraph$from_bytes <- function(data) .Call(wrap__RGraph__from_bytes, data)
+RGraph$from_bytes <- function(data, keys, identity, passphrase) .Call(wrap__RGraph__from_bytes, data, keys, identity, passphrase)
 
 RGraph$query <- function(query, reason, union_default) .Call(wrap__RGraph__query, self, query, reason, union_default)
+
+RGraph$gql_to_sparql <- function(query) .Call(wrap__RGraph__gql_to_sparql, self, query)
 
 RGraph$info <- function() .Call(wrap__RGraph__info, self)
 

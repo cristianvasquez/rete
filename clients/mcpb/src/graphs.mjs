@@ -12,7 +12,12 @@ import { pathToFileURL } from "node:url";
 
 import { build, open } from "rete-graph";
 
+import { openOptions } from "./secrets.mjs";
+
 const RETE_EXT = ".rete";
+const AGE_EXT = ".rete.age"; // a .rete inside an age file: needs an identity or passphrase (secrets.mjs)
+/** The extension a file name ends in, or "". */
+const reteExt = (name) => [AGE_EXT, RETE_EXT].find((e) => name.toLowerCase().endsWith(e)) ?? "";
 const SCAN_DEPTH = 4;
 const SCAN_TTL_MS = 5_000;
 const SKIP_DIRS = new Set(["node_modules", ".git", ".cache", "__pycache__"]);
@@ -117,12 +122,12 @@ export class GraphStore {
         if (e.name.startsWith(".") || SKIP_DIRS.has(e.name)) continue;
         const full = join(dir, e.name);
         if (e.isDirectory()) await walk(full, depth + 1);
-        else if (e.isFile() && e.name.toLowerCase().endsWith(RETE_EXT)) {
+        else if (e.isFile() && reteExt(e.name)) {
           if (seen.has(full)) continue;
           seen.add(full);
           const info = await stat(full).catch(() => null);
           files.push({
-            key: e.name.slice(0, -RETE_EXT.length),
+            key: e.name.slice(0, -reteExt(e.name).length),
             path: full,
             size: info?.size ?? 0,
             modified: info?.mtime?.toISOString() ?? null,
@@ -158,8 +163,10 @@ export class GraphStore {
    * tool call — in parts when it is too long for one: `append` adds a part to
    * the text already held and rebuilds the whole graph, so prefixes declared
    * in the first part carry over. A part that does not parse is not added.
+   * `blobs` (as `rete build --blobs[=MIN]`) is kept for the parts appended
+   * after it unless one gives it again.
    */
-  async loadChat(name, text, { format, append = false, quotedTripleSyntax = "rdf-star" } = {}) {
+  async loadChat(name, text, { format, append = false, quotedTripleSyntax, blobs } = {}) {
     const key = chatKey(name);
     const previous = this.#chat.get(key);
     const base = append ? previous : undefined;
@@ -173,6 +180,7 @@ export class GraphStore {
     if (format === "jelly" && append) {
       throw new UsageError("a Jelly file cannot be appended to: its lookup tables and options belong to one stream. Load it whole, from a file in a granted folder");
     }
+    blobs ??= base?.blobs;
     const all = base ? `${base.text}\n${text}` : text;
     const size = typeof all === "string" ? Buffer.byteLength(all) : all.length;
     if (size > CHAT_MAX_BYTES) {
@@ -183,7 +191,7 @@ export class GraphStore {
     }
     let built;
     try {
-      built = await build(all, format, { quotedTripleSyntax });
+      built = await build(all, format, { quotedTripleSyntax, blobs });
     } catch (error) {
       if (!base) throw error;
       const [first, ...rest] = String(error?.message ?? error).split("\n");
@@ -198,7 +206,7 @@ export class GraphStore {
     bytes.set(built);
     if (previous) this.#cache.delete(previous.source.cacheKey);
     const source = new Source({ kind: "chat", key, bytes, generation: (previous?.source.generation ?? 0) + 1 });
-    const entry = { source, text: typeof all === "string" ? all : "", size, format, parts: (base?.parts ?? 0) + 1, loadedAt: new Date().toISOString() };
+    const entry = { source, text: typeof all === "string" ? all : "", size, format, blobs, parts: (base?.parts ?? 0) + 1, loadedAt: new Date().toISOString() };
     this.#chat.set(key, entry);
     return entry;
   }
@@ -214,7 +222,7 @@ export class GraphStore {
     const key = chatKey(name);
     let graph;
     try {
-      graph = await open(bytes);
+      graph = await open(bytes, openOptions());
     } catch (error) {
       throw new UsageError(
         `${name} is not a .rete file this can read (${String(error?.message ?? error).split("\n")[0]}), ` +
@@ -310,7 +318,7 @@ export class GraphStore {
     }
 
     const files = await this.localFiles();
-    const bare = name.toLowerCase().endsWith(RETE_EXT) ? name.slice(0, -RETE_EXT.length) : name;
+    const bare = name.slice(0, name.length - reteExt(name).length);
     const byKey = files.find((f) => f.key === bare || f.key === name);
     if (byKey) return new Source({ kind: "local", key: byKey.key, path: byKey.path });
 
@@ -405,7 +413,7 @@ export class GraphStore {
       this.#cache.set(key, graph);
       return { graph, source };
     }
-    graph = await open(source.openTarget);
+    graph = await open(source.openTarget, openOptions());
     this.#cache.set(key, graph);
     while (this.#cache.size > this.maxOpen) {
       const oldest = this.#cache.keys().next().value;

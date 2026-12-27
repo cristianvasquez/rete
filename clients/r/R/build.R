@@ -28,13 +28,28 @@
 #'   curated half to the CLI's write-time rules (reserved top level, `theme`
 #'   must be a controlled-vocabulary IRI, the `extra` bag is bounded).
 #' @param quoted_triple_syntax What Turtle/TriG `<< s p o >>` means, with the
-#'   values and default of `rete build --quoted-triple-syntax`: `"rdf-star"`
-#'   (the default) reads a quoted triple, as every earlier release did;
-#'   `"rdf12"` reads RDF 1.2 — `<<( s p o )>>` is a triple term, `<< s p o >>`
-#'   a reifier, `{| … |}` an annotation. The same bytes are two different
-#'   graphs under the two, so it is chosen, not detected. N-Triples, N-Quads
-#'   and RDF/XML ignore it. RDF 1.2 Turtle read as `"rdf-star"` is an error
-#'   that names `"rdf12"`.
+#'   values and default of `rete build --quoted-triple-syntax`: `"rdf12"`
+#'   (the default) reads RDF 1.2 — `<<( s p o )>>` is a triple term,
+#'   `<< s p o >>` a reifier, `{| … |}` an annotation; `"rdf-star"` reads
+#'   `<< s p o >>` as a quoted triple, which is what releases before 0.8 did by
+#'   default. The same bytes are two different graphs under the two, so it is
+#'   chosen, not detected. N-Triples, N-Quads and RDF/XML ignore it. RDF 1.2
+#'   Turtle read as `"rdf-star"` is an error that names `"rdf12"`.
+#' @param blobs Store files inside the `.rete`, as `rete build --blobs[=MIN]`
+#'   does. `TRUE` moves every `xsd:base64Binary` literal of at least 16 KiB
+#'   (decoded) out of the dictionary into a blob section; a whole number sets
+#'   that minimum in bytes (at least 1). Queries return the same literals, and
+#'   `fn:blobSize`, `fn:blobType` and `fn:blobRef` describe the stored file.
+#'   `FALSE` or `NULL` (the default) writes no blob section. Readers before
+#'   0.8.1 refuse a file that has one.
+#' @param seal_key Seal every `xsd:base64Binary` object under this key, as
+#'   `rete build --seal-key`: 64 hex characters, or a raw vector of 32 bytes.
+#'   Each such literal, whatever its size, is encrypted into the blob section and
+#'   the graph keeps a `rete:sealed` reference. Read it back with
+#'   `rete_open(file, keys = key)`. A value that cannot be sealed (not canonical
+#'   base64, or inside a quoted triple) stops the build with an error that
+#'   counts them and names the first subject. `NULL` (the default) seals
+#'   nothing.
 #' @return A raw vector holding the file image — pass it to [rete_open()] or
 #'   write it with `writeBin()`.
 #' @examples
@@ -45,7 +60,10 @@
 rete_build <- function(text, format = "nt", card = NULL,
                        pyramid = c("louvain", "types", "none"),
                        text_index = FALSE, derive_card = FALSE,
-                       quoted_triple_syntax = c("rdf-star", "rdf12")) {
+                       quoted_triple_syntax = c("rdf12", "rdf-star"),
+                       blobs = FALSE, seal_key = NULL) {
+  seal_key <- as_seal_keys(seal_key)
+  if (length(seal_key) > 1L) stop("`seal_key` is one key")
   pyramid <- match.arg(pyramid)
   quoted_triple_syntax <- match.arg(quoted_triple_syntax)
   card_json <- if (is.null(card)) {
@@ -54,6 +72,17 @@ rete_build <- function(text, format = "nt", card = NULL,
     if (!is.list(card)) stop("`card` must be a named list")
     as.character(jsonlite::toJSON(card, auto_unbox = TRUE))
   }
+  blobs_min <- if (is.null(blobs) || identical(blobs, FALSE)) {
+    0
+  } else if (identical(blobs, TRUE)) {
+    16384
+  } else if (is.numeric(blobs) && length(blobs) == 1L && is.finite(blobs) &&
+             blobs >= 1 && blobs == trunc(blobs)) {
+    as.numeric(blobs)
+  } else {
+    stop("`blobs` must be TRUE, FALSE or a whole number of bytes, at least 1")
+  }
   build_dataset(text, format, card_json, pyramid, isTRUE(text_index),
-                isTRUE(derive_card), quoted_triple_syntax)
+                isTRUE(derive_card), quoted_triple_syntax, blobs_min,
+                if (length(seal_key)) seal_key else "")
 }

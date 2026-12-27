@@ -17,8 +17,8 @@ use rete_core::{IntoTextIndex, TextIndexScope};
 /// on unless `--no-schema`). Whatever is chosen, `rete build` keeps the labels
 /// and the schema out of the pyramid-meta, which carries only the community
 /// summary and descriptors.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BuildSections {
+#[derive(Debug, Clone)]
+pub(crate) struct BuildSections<'a> {
     /// `--label-index`.
     pub label_index: bool,
     /// `--label-index-graphs all`: the label index reads the named graphs too.
@@ -27,17 +27,32 @@ pub(crate) struct BuildSections {
     pub schema: bool,
     /// Not `--no-derive-iris`: look for IRIs the file spells out itself.
     pub derive_iris: bool,
+    /// `--blobs[=MIN]`: the blob section's threshold in decoded bytes, `None`
+    /// without the flag (no section).
+    pub blobs: Option<usize>,
+    /// `--seal-key`, `--seal-predicate`, `--seal-base64`: what to seal and under
+    /// which keys. Implies the blob section. A `&'static` so this struct stays
+    /// `Copy`: the plan is made once per command and lives as long as the process.
+    pub seal: Option<&'static rete_core::seal::SealPlan>,
+    /// `--spatial-index`: build the spatial WKB + Hilbert R-tree section.
+    pub spatial_index: bool,
+    /// `--vector-index`: build the quantized IVF vector ANN section.
+    pub vector_index: Option<rete_core::vector_index::VectorIndexOptions>,
+    /// `--blobs-dir <DIR>`: directory for external `ns#file` binary attachments.
+    pub blobs_dir: Option<&'a std::path::Path>,
+    /// `--csr[=out|both]`: build the on-disk paged CSR adjacency section.
+    pub csr: Option<rete_core::csr_section::CsrBuildOpts>,
 }
 
-impl BuildSections {
+impl BuildSections<'_> {
     /// The writer's derived-IRI detection for these sections.
-    pub(crate) fn derive(self) -> Option<rete_core::derived::DeriveOpts> {
+    pub(crate) fn derive(&self) -> Option<rete_core::derived::DeriveOpts> {
         self.derive_iris
             .then(rete_core::derived::DeriveOpts::default)
     }
 }
 
-impl Default for BuildSections {
+impl Default for BuildSections<'_> {
     /// What `rete build` writes with neither flag: the SCHEMA section, no
     /// label index.
     fn default() -> Self {
@@ -46,22 +61,31 @@ impl Default for BuildSections {
             label_index_named: false,
             schema: true,
             derive_iris: true,
+            blobs: None,
+            seal: None,
+            spatial_index: false,
+            vector_index: None,
+            blobs_dir: None,
+            csr: None,
         }
     }
 }
 
-impl BuildSections {
+impl<'a> BuildSections<'a> {
     /// The in-memory assembly options for these sections.
     #[allow(clippy::too_many_arguments)]
-    fn assemble_options<'a>(
-        self,
+    fn assemble_options<'b>(
+        &'b self,
         with_pyramid: bool,
-        text_index: Option<&'a TextIndexScope>,
-        type_override: Option<&'a str>,
+        text_index: Option<&'b TextIndexScope>,
+        type_override: Option<&'b str>,
         algo: rete_core::PyramidAlgo,
         perms: rete_core::PermSet,
         graphs: rete_core::GraphLayout,
-    ) -> ingest::AssembleOptions<'a> {
+    ) -> ingest::AssembleOptions<'b>
+    where
+        'a: 'b,
+    {
         ingest::AssembleOptions {
             with_pyramid,
             with_text_index: text_index.is_some(),
@@ -74,6 +98,12 @@ impl BuildSections {
             label_index: self.label_index,
             label_index_named: self.label_index_named,
             schema: self.schema,
+            blobs: self.blobs,
+            seal: self.seal,
+            spatial_index: self.spatial_index,
+            vector_index: self.vector_index.as_ref(),
+            blobs_dir: self.blobs_dir,
+            csr: self.csr,
         }
     }
 }
@@ -143,7 +173,7 @@ pub(crate) struct RecordFlags<'a> {
     pub text_index: Option<&'a TextIndexScope>,
     pub materialize: bool,
     pub reason: bool,
-    pub sections: BuildSections,
+    pub sections: BuildSections<'a>,
     pub perms: rete_core::PermSet,
     pub graphs: rete_core::GraphLayout,
     pub collapse_graphs: bool,
@@ -166,6 +196,43 @@ impl RecordFlags<'_> {
             label_index_graphs: (self.sections.label_index && self.sections.label_index_named)
                 .then(|| "all".to_string()),
             no_schema: !self.sections.schema,
+            blobs: self.sections.blobs.map(|n| n as u64),
+            seal: self
+                .sections
+                .seal
+                .iter()
+                .flat_map(|p| p.slots())
+                .map(|s| buildinfo::SealSlotInfo {
+                    slot: s.slot,
+                    kid: s.kid,
+                })
+                .collect(),
+            spatial_index: self.sections.spatial_index,
+            vector_index: self.sections.vector_index.is_some(),
+            vector_quant: self
+                .sections
+                .vector_index
+                .as_ref()
+                .map(|v| v.quant.as_str().to_string()),
+            vector_metric: self
+                .sections
+                .vector_index
+                .as_ref()
+                .map(|v| v.metric.as_str().to_string()),
+            vector_predicates: self
+                .sections
+                .vector_index
+                .as_ref()
+                .map(|v| v.predicates.clone())
+                .unwrap_or_default(),
+            blobs_dir: self.sections.blobs_dir.is_some(),
+            csr: self.sections.csr.map(|c| {
+                if c.reverse {
+                    "both".to_string()
+                } else {
+                    "out".to_string()
+                }
+            }),
             materialize: self.materialize,
             reason: self.reason,
             pyramid_algo: (!self.no_pyramid).then(|| {
@@ -491,6 +558,12 @@ fn looks_like_non_rdf_owl(text: &str) -> bool {
         || (!head.trim_start().starts_with('<') && head.contains("Ontology("))
 }
 
+/// The hint under an RDF/XML error when the file is really OWL/XML or OWL
+/// Functional Syntax.
+const OWL_HINT: &str = "hint: this looks like OWL/XML or OWL Functional Syntax, which are not \
+     RDF. Convert to RDF/XML or Turtle first (e.g. owlready2, `robot convert`, or Protégé → Save \
+     as → RDF/XML), then build that.";
+
 /// What `--strict` refused, and the three ways forward. Printed under the
 /// parser's own message, which already names the offending IRI and the rule it
 /// breaks.
@@ -499,14 +572,53 @@ const STRICT_HINT: &str = "hint: `--strict` refuses input carrying IRIs the N-Tr
      build then reports how many it ingested — or repair the source.\n      `rete export \
      --sanitize-iris` percent-encodes the repairable classes on the way out.";
 
+/// Whether `--quoted-triple-syntax` was given on this command line. A CLI run
+/// is one command, so this is a process-wide fact, set once by
+/// [`input_surface`].
+static SURFACE_EXPLICIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How many inputs this run read as RDF 1.2 with `<< s p o >>` and no version
+/// directive (see [`note_reifier`]); the build record keeps the number.
+static REIFIER_NOTICES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The `--quoted-triple-syntax` of a `build` or `validate`: the value given, or
+/// the default `rdf12`. Remembers which, because only the default earns the
+/// reifier warning.
+pub(crate) fn input_surface(arg: Option<&str>) -> anyhow::Result<ingest::QuotedTripleSurface> {
+    SURFACE_EXPLICIT.store(arg.is_some(), std::sync::atomic::Ordering::Relaxed);
+    super::export::parse_quoted_triple_syntax(arg.unwrap_or("rdf12"))
+}
+
+/// Inputs this run flagged with the reifier warning.
+pub(crate) fn reifier_notices() -> u64 {
+    REIFIER_NOTICES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Say, once per input, that `<< s p o >>` was read as an RDF 1.2 reifier. The
+/// reader raised the flag on `audit`; this clears it so the next input starts
+/// clean. To stderr, like every other build warning: stdout may be a dump.
+fn note_reifier(audit: &mut ingest::IriAudit, input: &str) {
+    if !std::mem::take(&mut audit.reifier_notice) {
+        return;
+    }
+    REIFIER_NOTICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    eprintln!(
+        "warning: {input}: {}: pass `--quoted-triple-syntax rdf-star`.",
+        ingest::RDF12_REIFIER_NOTICE
+    );
+}
+
 /// The invalid-IRI audit a build runs: counting by default, refusing under
-/// `--strict`.
+/// `--strict`. It also asks the Turtle/TriG reader to watch for an undeclared
+/// `<< s p o >>` unless the surface was named on the command line.
 fn iri_audit(strict: bool) -> ingest::IriAudit {
-    if strict {
+    let mut audit = if strict {
         ingest::IriAudit::refusing()
     } else {
         ingest::IriAudit::counting()
-    }
+    };
+    audit.scan_reifier = !SURFACE_EXPLICIT.load(std::sync::atomic::Ordering::Relaxed);
+    audit
 }
 
 /// Present an ingest error, adding the `--strict` explanation when the refusal
@@ -550,85 +662,227 @@ fn parse_inputs(
     for (i, input) in inputs.iter().enumerate() {
         let tap = taps.get(i);
         let fmt = input_format(input, format);
-        // Stream N-Triples / N-Quads files line by line so the whole file text is
-        // never resident — the big-build memory win. Pre-size from the file length
-        // (~64 B/line) to avoid Vec doublings; for a compressed input that hint is
-        // the *compressed* length, which under-shoots harmlessly. stdin and the
-        // structured syntaxes take the text path below.
-        let parsed = if matches!(fmt, "jsonld" | "yamlld") {
-            // Read whole, with remote contexts only from `--context` / `--fetch-contexts`.
-            let text = read_input(input, tap)?;
-            ingest::parse_jsonld_audited(
-                &text,
-                fmt == "yamlld",
-                &super::jsonld_ctx::options(),
-                Some(audit),
-            )
-            .map_err(|e| ingest_error(Some(input), e))?
-        } else if fmt == "jelly" || (input != "-" && (fmt == "nt" || fmt == "nq")) {
+        // Stream every reader-supported syntax directly from disk/gzip/stdin so
+        // the uncompressed source text is never held as a whole-file `String`
+        // beside `Vec<RawQuad>`. Pre-size from the file length (~64 B/statement)
+        // to avoid Vec doublings; for a compressed input that hint is the
+        // *compressed* length, which under-shoots harmlessly.
+        if input != "-" && !matches!(fmt, "jsonld" | "yamlld") {
             let cap = std::fs::metadata(input)
                 .map(|m| (m.len() / 64) as usize)
                 .unwrap_or(0);
-            ingest::parse_reader_audited(open_reader_tapped(input, tap)?, fmt, cap, Some(audit))
-                .map_err(|e| ingest_error(Some(input), e))?
-        } else {
-            let text = read_input(input, tap)?;
-            ingest::parse_statements_audited_surface(&text, fmt, Some(audit), surface).map_err(
-                |e| {
-                    // OWL/XML and Functional Syntax look like ".owl" but are NOT RDF, so
-                    // the RDF/XML reader rejects them. Point the user at the fix instead
-                    // of leaving a cryptic XML error.
-                    if fmt == "rdfxml" && looks_like_non_rdf_owl(&text) {
-                        anyhow::anyhow!(
-                            "{input}: {e}\n\
-                         hint: this looks like OWL/XML or OWL Functional Syntax, which \
-                         are not RDF. Convert to RDF/XML or Turtle first (e.g. owlready2, \
-                         `robot convert`, or Protégé → Save as → RDF/XML), then build that."
-                        )
-                    } else {
-                        ingest_error(Some(input), e)
-                    }
-                },
-            )?
-        };
+            quads.reserve(cap);
+        }
         // This file's plan: its graph, if files are graphs, and its blank
         // nodes kept apart from the other files'.
-        let parsed = match file_plans.and_then(|p| p.get(i)) {
-            Some(plan) => parsed
-                .into_iter()
-                .map(|q| super::build_folder::place(q, plan))
-                .collect(),
-            None => parsed,
-        };
-        // Move the first input's vec in; only pay an extend-copy when merging more.
-        if quads.is_empty() {
-            quads = parsed;
-        } else {
-            quads.extend(parsed);
-        }
+        let plan = file_plans.and_then(|p| p.get(i));
+        stream_input(input, fmt, tap, audit, surface, &mut |q| {
+            let q = match plan {
+                Some(plan) => super::build_folder::place(q, plan),
+                None => q,
+            };
+            quads.push(q);
+            if quads.len() & 0xFFF == 0 {
+                live::set_stat(Stat::Statements, quads.len() as u64);
+            }
+        })?;
     }
     Ok(quads)
+}
+
+/// What `validate` keeps of an input while it streams past: the first bytes (to
+/// tell OWL/XML from RDF/XML in an error) and whether `<<(` went by (to explain
+/// an RDF 1.2 file read as RDF-star). A few bytes, however large the input.
+#[derive(Default)]
+struct ProbeState {
+    head: Vec<u8>,
+    tail: [u8; 2],
+    tail_len: usize,
+    triple_term: bool,
+}
+
+struct Probe<R> {
+    inner: R,
+    state: std::rc::Rc<std::cell::RefCell<ProbeState>>,
+    /// Look for `<<(` (only needed for the RDF-star surface on Turtle/TriG).
+    scan_triple_term: bool,
+}
+
+impl<R: std::io::Read> std::io::Read for Probe<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let got = &buf[..n];
+        let mut st = self.state.borrow_mut();
+        if st.head.len() < 4096 {
+            let take = (4096 - st.head.len()).min(n);
+            st.head.extend_from_slice(&got[..take]);
+        }
+        if self.scan_triple_term && !st.triple_term && n > 0 {
+            // `<<(` may straddle two reads: look at the last two bytes of the
+            // previous one together with the start of this one.
+            let mut joined = Vec::with_capacity(st.tail_len + 2);
+            joined.extend_from_slice(&st.tail[..st.tail_len]);
+            joined.extend_from_slice(&got[..got.len().min(2)]);
+            if joined.windows(3).any(|w| w == b"<<(") || got.windows(3).any(|w| w == b"<<(") {
+                st.triple_term = true;
+            }
+            let mut all = st.tail[..st.tail_len].to_vec();
+            all.extend_from_slice(&got[got.len().saturating_sub(2)..]);
+            let from = all.len().saturating_sub(2);
+            let len = all.len() - from;
+            st.tail_len = len;
+            st.tail[..len].copy_from_slice(&all[from..]);
+        }
+        Ok(n)
+    }
+}
+
+/// The default memory budget of `rete validate`, in MiB. Everything it holds is
+/// counters except the set of distinct named graphs, which is what the budget
+/// bounds.
+pub(crate) const VALIDATE_DEFAULT_BUDGET_MB: u64 = 512;
+
+/// Stream one input into `visit`, as `build` and `validate` read it, and
+/// explain a failure the way the whole-text path used to (the RDF 1.2 hint, the
+/// OWL/XML hint). Nothing but the parser's own state is held (JSON-LD and
+/// YAML-LD excepted: `rete_core::ingest` expands those whole).
+fn stream_input(
+    input: &str,
+    fmt: &str,
+    tap: Option<&buildinfo::InputTap>,
+    audit: &mut ingest::IriAudit,
+    surface: ingest::QuotedTripleSurface,
+    visit: &mut dyn FnMut(ingest::RawQuad),
+) -> anyhow::Result<()> {
+    if matches!(fmt, "jsonld" | "yamlld") {
+        // A JSON-LD document is expanded whole: this one cannot stream.
+        let text = read_input(input, tap)?;
+        let quads = ingest::parse_jsonld_audited(
+            &text,
+            fmt == "yamlld",
+            &super::jsonld_ctx::options(),
+            Some(audit),
+        )
+        .map_err(|e| ingest_error(Some(input), e))?;
+        quads.into_iter().for_each(visit);
+        return Ok(());
+    }
+    let rd = open_reader_tapped(input, tap)?;
+    let state = std::rc::Rc::new(std::cell::RefCell::new(ProbeState::default()));
+    let scan_triple_term =
+        surface == ingest::QuotedTripleSurface::RdfStar && matches!(fmt, "ttl" | "trig");
+    let probe = Probe {
+        inner: rd,
+        state: state.clone(),
+        scan_triple_term,
+    };
+    let mut br = std::io::BufReader::with_capacity(1 << 20, probe);
+    let r = ingest::stream_reader_audited_surface(&mut br, fmt, Some(&mut *audit), surface, visit);
+    match r {
+        Ok(()) => {
+            if tap.is_some() {
+                // Ensure any trailing bytes after a root element (e.g. RDF/XML)
+                // still pass through `CountedRead` so the build record's input
+                // size and BLAKE3 digest cover the entire stored file.
+                let _ = std::io::copy(&mut br, &mut std::io::sink());
+            }
+            if matches!(fmt, "ttl" | "trig" | "rdfxml") {
+                note_reifier(audit, input);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            // Read the rest when an error hint depends on bytes not yet seen
+            // (`<<(` under `rdf-star`, or the opening 4 KiB of RDF/XML), so the
+            // explanation matches the whole-text path without holding the file.
+            if (scan_triple_term && !state.borrow().triple_term)
+                || (fmt == "rdfxml" && state.borrow().head.len() < 4096)
+            {
+                let _ = std::io::copy(&mut br, &mut std::io::sink());
+            }
+            let st = state.borrow();
+            let e = match e {
+                ingest::IngestError::Turtle(m) if st.triple_term => {
+                    ingest::IngestError::Turtle(format!("{m}{}", ingest::RDF12_SURFACE_HINT))
+                }
+                ingest::IngestError::TriG(m) if st.triple_term => {
+                    ingest::IngestError::TriG(format!("{m}{}", ingest::RDF12_SURFACE_HINT))
+                }
+                e => e,
+            };
+            if fmt == "rdfxml" && looks_like_non_rdf_owl(&String::from_utf8_lossy(&st.head)) {
+                anyhow::bail!("{input}: {e}\n{OWL_HINT}");
+            }
+            Err(ingest_error(Some(input), e))
+        }
+    }
 }
 
 /// Parse inputs without building — report triple/quad and named-graph counts, or
 /// fail with a clear parse error. The way to check an RDF file (N-Triples /
 /// N-Quads / Turtle) is well-formed before ingesting it.
+///
+/// One streaming pass in bounded memory: statements are counted as they go by,
+/// and the distinct named graphs are counted exactly by a set that spills to an
+/// external sort when it outgrows `budget_mb` (see `rete_core::distinct`). A
+/// JSON-LD / YAML-LD document is the exception: it is expanded whole.
 pub(crate) fn validate(
     inputs: &[String],
     format: Option<&str>,
     strict: bool,
     surface: ingest::QuotedTripleSurface,
+    budget_mb: u64,
+    tmp_dir: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut audit = iri_audit(strict);
-    let quads = parse_inputs(inputs, format, &mut audit, surface, &[], None)?;
-    let named: std::collections::BTreeSet<&String> =
-        quads.iter().filter_map(|(_, _, _, g)| g.as_ref()).collect();
-    let in_default = quads.iter().filter(|(_, _, _, g)| g.is_none()).count();
+    progress::plan(progress::Plan {
+        kind: progress::Kind::InRamText,
+        phases: vec![Phase::Parse],
+        perms: 0,
+        label_index: false,
+    });
+    live::begin(Phase::Parse, progress::input_bytes(inputs), Unit::Bytes);
+    let tmp = tmp_dir
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut graphs = rete_core::distinct::DistinctCounter::new(
+        (budget_mb.saturating_mul(1 << 20)).min(usize::MAX as u64) as usize,
+        tmp,
+    );
+    let (mut total, mut in_default) = (0u64, 0u64);
+    let mut io_error: Option<std::io::Error> = None;
+    for input in inputs {
+        let fmt = input_format(input, format);
+        stream_input(input, fmt, None, &mut audit, surface, &mut |(
+            _,
+            _,
+            _,
+            g,
+        )| {
+            total += 1;
+            match g {
+                None => in_default += 1,
+                Some(g) => {
+                    if io_error.is_none() {
+                        if let Err(e) = graphs.add(&g) {
+                            io_error = Some(e);
+                        }
+                    }
+                }
+            }
+            if total & 0xFFF == 0 {
+                live::set_stat(Stat::Statements, total);
+            }
+        })?;
+        if let Some(e) = io_error.take() {
+            anyhow::bail!("{input}: counting the named graphs spilled to disk and failed: {e}");
+        }
+    }
+    live::set_stat(Stat::Statements, total);
+    let named = graphs.finish()?;
+    progress::finish(total, "");
     println!(
-        "valid: {} statement(s) — {} in the default graph, {} named graph(s)",
-        quads.len(),
-        in_default,
-        named.len()
+        "valid: {total} statement(s) — {in_default} in the default graph, {named} named graph(s)"
     );
     // "Parses" and "is valid RDF" are not the same claim, and `validate` is
     // exactly where the difference should be visible.
@@ -658,7 +912,7 @@ pub(crate) fn build(
     graphs: rete_core::GraphLayout,
     strict: bool,
     surface: ingest::QuotedTripleSurface,
-    sections: BuildSections,
+    sections: BuildSections<'_>,
     file_plans: Option<&[super::build_folder::FilePlan]>,
 ) -> anyhow::Result<()> {
     let text_index = text_index.into_text_index();
@@ -676,6 +930,9 @@ pub(crate) fn build(
     // opened. Every build carries a record, so every input is hashed as it is
     // read.
     let rec = buildinfo::Recorder::start(&inputs_fmt[..]);
+    if let Some(k) = sections.seal.and_then(|p| p.first_key()) {
+        rec.key_inputs(k);
+    }
     let flags = RecordFlags {
         command: "build",
         format,
@@ -684,7 +941,7 @@ pub(crate) fn build(
         text_index: text_index.as_ref(),
         materialize,
         reason,
-        sections,
+        sections: sections.clone(),
         perms,
         graphs,
         collapse_graphs,
@@ -730,7 +987,7 @@ pub(crate) fn build(
         !no_card_costs,
         !no_pyramid,
         text_index.is_some(),
-        sections,
+        sections.clone(),
         perms,
     ));
     if streamable {
@@ -828,20 +1085,25 @@ pub(crate) fn build(
         )?;
         progress::finish(stats.statements as u64, output);
         print_build_summary(output, &stats, len);
-        warn_if_no_label_index(output, sections, &stats);
+        warn_if_no_label_index(
+            output,
+            sections.label_index,
+            sections.label_index_named,
+            &stats,
+        );
         crate::commands::iri_report::warn_after_build(&audit.report);
         return Ok(());
     }
 
     // 1. Parse every input into quads (triples → default graph, `None`).
-    // Progress is in input bytes; they bound the parse only when every input
-    // is a line-based file, parsed as it is read.
-    let line_files = inputs
+    // Progress is in input bytes; they bound the parse whenever every input is
+    // a streamed file (everything except stdin and whole-document JSON-LD/YAML-LD).
+    let streamed_files = inputs
         .iter()
-        .all(|i| i != "-" && matches!(input_format(i, format), "nt" | "nq" | "jelly"));
+        .all(|i| i != "-" && !matches!(input_format(i, format), "jsonld" | "yamlld"));
     live::begin(
         Phase::Parse,
-        if line_files {
+        if streamed_files {
             progress::input_bytes(inputs)
         } else {
             None
@@ -914,7 +1176,7 @@ pub(crate) fn build(
         None
     };
     let (bytes, stats) =
-        ingest::assemble_dataset_opts(quads, &opts, |stats, quads| match curated {
+        ingest::try_assemble_dataset_opts(quads, &opts, |stats, quads| match curated {
             Some(curated) => {
                 live::begin(Phase::CardDerive, None, Unit::None);
                 let mut dataset_card = card::derive_card(
@@ -935,7 +1197,8 @@ pub(crate) fn build(
                 })
             }
             None => rete_core::ingest::DeferredMetadata::none(),
-        });
+        })
+        .map_err(|e| ingest_error(None, e))?;
     let bytes = super::v06::finish_with(bytes, sections.derive())?;
     let len = write_carded(
         output,
@@ -949,7 +1212,12 @@ pub(crate) fn build(
     )?;
     progress::finish(stats.statements as u64, output);
     print_build_summary(output, &stats, len);
-    warn_if_no_label_index(output, sections, &stats);
+    warn_if_no_label_index(
+        output,
+        sections.label_index,
+        sections.label_index_named,
+        &stats,
+    );
     crate::commands::iri_report::warn_after_build(&audit.report);
     Ok(())
 }
@@ -963,7 +1231,7 @@ fn in_ram_plan(
     measure_costs: bool,
     pyramid: bool,
     text_index: bool,
-    sections: BuildSections,
+    sections: BuildSections<'_>,
     perms: rete_core::PermSet,
 ) -> progress::Plan {
     let mut phases = if streamable {
@@ -1004,7 +1272,7 @@ fn in_ram_plan(
             progress::Kind::InRamText
         },
         phases,
-        perms: perms.len(),
+        perms: perms.len().max(3),
         label_index: sections.label_index,
     }
 }
@@ -1018,7 +1286,7 @@ pub(crate) fn external_plan(
     read: bool,
     named_graphs: bool,
     text_index: bool,
-    sections: BuildSections,
+    sections: BuildSections<'_>,
     card: bool,
     measure_costs: bool,
     perms: rete_core::PermSet,
@@ -1055,9 +1323,95 @@ pub(crate) fn external_plan(
     progress::Plan {
         kind,
         phases,
-        perms: perms.len(),
+        perms: perms.len().max(3),
         label_index: sections.label_index,
     }
+}
+
+/// Available memory in bytes for `rete build`'s automatic memory-bounded
+/// fallback: `RETE_AVAILABLE_MEMORY_MB` (in MiB, `> 0`) overrides the host
+/// probe for deterministic cross-platform tests, falling back to
+/// [`rete_core::available_memory`].
+pub(crate) fn available_build_memory_bytes() -> Option<u64> {
+    if let Some(mb) = std::env::var("RETE_AVAILABLE_MEMORY_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+    {
+        return Some(mb.saturating_mul(1 << 20));
+    }
+    rete_core::available_memory()
+}
+
+/// Estimate the peak in-RAM working set of `inputs` (`est_uncompressed * 6`,
+/// counting `.gz`/`.gzip` files at 5× their compressed size), and when it
+/// exceeds half of `avail` return `Some((est_ram, avail_bytes, auto_mb))` so
+/// `rete build` can switch to the memory-bounded builder instead of OOMing.
+pub(crate) fn auto_memory_budget_mb_with_avail(
+    inputs: &[String],
+    format: Option<&str>,
+    pyramid_algo: &str,
+    pyramid_algo_set: bool,
+    avail: Option<u64>,
+) -> Option<(u64, u64, u64)> {
+    if inputs.is_empty() {
+        return None;
+    }
+    if !inputs.iter().all(|p| {
+        p != "-"
+            && matches!(
+                input_format(p, format),
+                "nt" | "nq" | "ttl" | "trig" | "jelly"
+            )
+    }) {
+        return None;
+    }
+    let mut est_uncompressed: u64 = 0;
+    for p in inputs {
+        let len = std::fs::metadata(p).ok()?.len();
+        let lower = p.to_ascii_lowercase();
+        let factor = if lower.ends_with(".gz") || lower.ends_with(".gzip") {
+            5
+        } else {
+            1
+        };
+        est_uncompressed = est_uncompressed.saturating_add(len.saturating_mul(factor));
+    }
+    let est_ram = est_uncompressed.saturating_mul(6);
+    let avail_bytes = avail?;
+    if est_ram <= avail_bytes / 2 {
+        return None;
+    }
+    if pyramid_algo_set && pyramid_algo == "louvain" {
+        return None;
+    }
+    let auto_mb = ((avail_bytes >> 20) / 2).max(64);
+    Some((est_ram, avail_bytes, auto_mb))
+}
+
+/// Probe available memory and return `Some(auto_mb)` (logging the fallback to
+/// stderr) when `inputs`' estimated in-RAM working set exceeds half of
+/// available memory.
+pub(crate) fn auto_memory_budget_mb(
+    inputs: &[String],
+    format: Option<&str>,
+    pyramid_algo: &str,
+    pyramid_algo_set: bool,
+) -> Option<u64> {
+    let (est_ram, avail_bytes, auto_mb) = auto_memory_budget_mb_with_avail(
+        inputs,
+        format,
+        pyramid_algo,
+        pyramid_algo_set,
+        available_build_memory_bytes(),
+    )?;
+    eprintln!(
+        "rete build: estimated in-RAM working set (~{} MiB) exceeds half of available memory ({} MiB); switching to --memory-budget-mb {} (pass --in-memory to force in-RAM)",
+        (est_ram >> 20).max(1),
+        avail_bytes >> 20,
+        auto_mb,
+    );
+    Some(auto_mb)
 }
 
 /// `rete build --memory-budget-mb <N>`: the **memory-bounded external build** —
@@ -1107,8 +1461,9 @@ pub(crate) fn build_external_cmd(
     strict: bool,
     surface: ingest::QuotedTripleSurface,
     type_predicate: Option<&str>,
-    sections: BuildSections,
+    sections: BuildSections<'_>,
     file_plans: Option<&[super::build_folder::FilePlan]>,
+    resume_args: ResumeArgs,
     types_pyramid: bool,
 ) -> anyhow::Result<()> {
     if materialize || reason {
@@ -1154,7 +1509,36 @@ pub(crate) fn build_external_cmd(
         );
     }
 
+    let out_path = std::path::Path::new(output).to_path_buf();
+    // Where the spill lives: what the core computes too.
+    let spill_parent = tmp_dir
+        .map(std::path::PathBuf::from)
+        .or_else(|| out_path.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    if resume_args.discard {
+        match rete_core::extbuild_resume::discard_spill(&spill_parent, &out_path) {
+            Ok(Some(dir)) => eprintln!("rete: discarded the spill {}", dir.display()),
+            Ok(None) => eprintln!("rete: no spill to discard for {output}"),
+            Err(e) => anyhow::bail!("--discard-spill: {e}"),
+        }
+    }
+    if resume_args.resume && (resume_args.no_checkpoint || uses_stdin) {
+        anyhow::bail!(
+            "--resume: {}",
+            if uses_stdin {
+                "a build from stdin cannot be resumed (the input cannot be read again)"
+            } else {
+                "it needs the checkpoints --no-checkpoint turns off"
+            }
+        );
+    }
+    // Checkpoints: on, unless asked off; a pipe cannot be read again.
+    let checkpointing = !resume_args.no_checkpoint && !uses_stdin;
+
     let rec = std::rc::Rc::new(buildinfo::Recorder::start(&inputs_fmt[..]));
+    if let Some(k) = sections.seal.and_then(|p| p.first_key()) {
+        rec.key_inputs(k);
+    }
     let curated = if card_args.requested() {
         Some(card::load_curated(&card_args)?)
     } else {
@@ -1176,7 +1560,7 @@ pub(crate) fn build_external_cmd(
         text_index: text_index.as_ref(),
         materialize: false,
         reason: false,
-        sections,
+        sections: sections.clone(),
         perms,
         graphs,
         collapse_graphs,
@@ -1192,7 +1576,6 @@ pub(crate) fn build_external_cmd(
         rec.begin(&mut info);
         std::rc::Rc::new(std::cell::RefCell::new(info))
     };
-    let out_path = std::path::Path::new(output).to_path_buf();
     // Named graphs come from N-Quads and TriG unless they are folded away.
     let named = !collapse_graphs
         && (file_plans.is_some_and(|p| p.iter().any(|f| f.graph.is_some()))
@@ -1204,7 +1587,7 @@ pub(crate) fn build_external_cmd(
         false,
         named,
         text_index.is_some(),
-        sections,
+        sections.clone(),
         curated.is_some(),
         measure_costs,
         perms,
@@ -1230,6 +1613,56 @@ pub(crate) fn build_external_cmd(
             "build",
         ))
     };
+    // A resumable build: checkpoints in the spill directory, kept if the build
+    // stops (see `rete_core::extbuild_resume`).
+    let resume_opts = checkpointing.then(|| {
+        let card_file = card_args
+            .file
+            .as_deref()
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|b| blake3::hash(&b).to_hex().to_string())
+            .unwrap_or_default();
+        let mut o = rete_core::extbuild_resume::ResumeOptions::new(resume_args.resume);
+        o.fingerprint = vec![
+            ("input-format".into(), format.unwrap_or("").into()),
+            (
+                "input-formats".into(),
+                inputs_fmt
+                    .iter()
+                    .map(|(_, f)| *f)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            ("collapse-graphs".into(), collapse_graphs.to_string()),
+            ("strict".into(), strict.to_string()),
+            ("quoted-triple-syntax".into(), format!("{surface:?}")),
+            ("card".into(), format!("{card_args:?}")),
+            ("card-file-blake3".into(), card_file),
+            ("card-costs".into(), measure_costs.to_string()),
+            ("file-plans".into(), format!("{file_plans:?}")),
+        ];
+        o.inputs = inputs
+            .iter()
+            .map(|p| {
+                rete_core::extbuild_resume::InputSig::of(p).unwrap_or(
+                    rete_core::extbuild_resume::InputSig {
+                        path: p.clone(),
+                        size: 0,
+                        mtime_ns: None,
+                    },
+                )
+            })
+            .collect();
+        let (rec, audit, info, outcome) =
+            (rec.clone(), audit.clone(), info.clone(), outcome.clone());
+        o.caller = Some(Box::new(move |ev| {
+            caller_state(ev, &rec, &audit, &info, &outcome)
+        }));
+        o
+    });
+    if resume_opts.is_some() {
+        install_stop_handler(resume_command(memory_budget_mb));
+    }
     let stats = rete_core::extbuild::build_external(
         |visit| {
             live::set_total(progress::input_bytes(inputs), Unit::Bytes);
@@ -1272,6 +1705,7 @@ pub(crate) fn build_external_cmd(
                     return Err(e);
                 }
                 res.map_err(rete_core::extbuild::ExtBuildError::Ingest)?;
+                note_reifier(&mut guard, path);
             }
             Ok(())
         },
@@ -1295,21 +1729,198 @@ pub(crate) fn build_external_cmd(
             card_from_image,
             derive: sections.derive(),
             pyramid: None,
+            resume: resume_opts,
             types_pyramid,
+            blobs: sections.blobs,
+            seal: sections.seal.cloned(),
+            spatial_index: sections.spatial_index,
+            vector_index: sections.vector_index,
+            blobs_dir: sections.blobs_dir.map(std::path::Path::to_path_buf),
+            csr: sections.csr,
         },
     )
-    .map_err(|e| match e {
-        rete_core::extbuild::ExtBuildError::Ingest(inner) => ingest_error(None, inner),
-        other => anyhow::anyhow!("{other}"),
+    .map_err(|e| {
+        // A build stopped after its first checkpoint left a spill that
+        // `--resume` continues.
+        let kept = rete_core::extbuild_resume::has_state(&spill_parent, &out_path);
+        let resumable = matches!(
+            e,
+            rete_core::extbuild::ExtBuildError::Stopped(_)
+                | rete_core::extbuild::ExtBuildError::Io(_)
+        );
+        let base = match e {
+            rete_core::extbuild::ExtBuildError::Ingest(inner) => ingest_error(None, inner),
+            other => anyhow::anyhow!("{other}"),
+        };
+        if !kept {
+            return base;
+        }
+        let dir = rete_core::extbuild_resume::spill_dir_for(&spill_parent, &out_path);
+        let at = rete_core::extbuild_resume::state_summary(&spill_parent, &out_path)
+            .map(|(s, n)| format!(" at the {s} checkpoint ({n} written)"))
+            .unwrap_or_default();
+        if resumable {
+            anyhow::Error::new(Resumable(format!(
+                "{base:#}\nthe build stopped{at}; its spill is kept in {}\nresume with: {}",
+                dir.display(),
+                resume_command(memory_budget_mb)
+            )))
+        } else {
+            anyhow::anyhow!(
+                "{base:#}\nits spill is kept in {}{at}: once the cause is fixed, `--resume` \
+                 continues it, `--discard-spill` deletes it",
+                dir.display()
+            )
+        }
     })?;
     let report = audit.borrow().report.clone();
     finish_full_card(output, &info, &rec, &outcome, memory_budget_mb)?;
     let byte_len = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0) as usize;
     progress::finish(stats.statements as u64, output);
     print_build_summary(output, &stats, byte_len);
-    warn_if_no_label_index(output, sections, &stats);
+    warn_if_no_label_index(
+        output,
+        sections.label_index,
+        sections.label_index_named,
+        &stats,
+    );
     crate::commands::iri_report::warn_after_build(&report);
     Ok(())
+}
+
+/// `rete build --memory-budget-mb`'s flags about stopping and resuming.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ResumeArgs {
+    /// `--resume`: continue the interrupted build of this output.
+    pub resume: bool,
+    /// `--discard-spill`: delete the interrupted build's spill first.
+    pub discard: bool,
+    /// `--no-checkpoint`: no checkpoints (the build as it was before them).
+    pub no_checkpoint: bool,
+}
+
+/// A build that stopped and can be resumed: `rete` exits with
+/// [`rete_core::extbuild_resume::EXIT_RESUMABLE`].
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct Resumable(pub String);
+
+/// The command line that resumes this build: the one that is running, with
+/// `--resume` added (and `--discard-spill` taken off). If the build entered the
+/// bounded builder automatically without `--memory-budget-mb`, include the
+/// chosen budget so `--resume` (which requires `--memory-budget-mb`) runs.
+fn resume_command(memory_budget_mb: u64) -> String {
+    let quote = |a: String| {
+        if !a.is_empty()
+            && a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c))
+        {
+            a
+        } else {
+            format!("'{}'", a.replace('\'', "'\''"))
+        }
+    };
+    let mut args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .filter(|a| a != "--discard-spill")
+        .collect();
+    if !args
+        .iter()
+        .any(|a| a == "--memory-budget-mb" || a.starts_with("--memory-budget-mb="))
+    {
+        args.push("--memory-budget-mb".into());
+        args.push(memory_budget_mb.to_string());
+    }
+    if !args.iter().any(|a| a == "--resume") {
+        args.push("--resume".into());
+    }
+    if let Some(first) = args.first_mut() {
+        // the binary as it was started, not a path of this machine's build dir
+        *first = "rete".into();
+    }
+    args.into_iter().map(quote).collect::<Vec<_>>().join(" ")
+}
+
+/// SIGINT and SIGTERM (`docker stop`) pause a resumable build: the checkpoints
+/// are the state, so the handler only says how to continue and exits with the
+/// documented code. The unit in flight is abandoned; `--resume` redoes it.
+fn install_stop_handler(command: String) {
+    let _ = ctrlc::set_handler(move || {
+        if rete_core::extbuild_resume::checkpoint_exists() {
+            eprintln!("\nrete: stopped by a signal; the build is paused. Resume with: {command}");
+            std::process::exit(rete_core::extbuild_resume::EXIT_RESUMABLE);
+        }
+        eprintln!("\nrete: stopped by a signal before the first checkpoint; nothing to resume");
+        std::process::exit(1);
+    });
+}
+
+/// The CLI's part of a checkpoint: what only the CLI knows and a resumed build
+/// cannot recompute because it does not read the input again (after the
+/// chunks are sealed) or does not derive the card again (after it is made).
+fn caller_state(
+    ev: rete_core::extbuild_resume::CallerEvent<'_>,
+    rec: &buildinfo::Recorder,
+    audit: &std::cell::RefCell<ingest::IriAudit>,
+    info: &std::cell::RefCell<buildinfo::BuildInfo>,
+    outcome: &CardOutcome,
+) -> Option<String> {
+    use rete_core::extbuild_resume::{CallerEvent, Stage};
+    match ev {
+        CallerEvent::Snapshot(Stage::Chunked) => {
+            let taps: Vec<_> = rec
+                .taps
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "bytes": t.bytes.get(),
+                        "gzip": t.gzip.get(),
+                        "blake3": t.hasher.borrow().finalize().to_hex().to_string(),
+                    })
+                })
+                .collect();
+            Some(
+                serde_json::json!({
+                    "statements_read": rec.statements_read.get(),
+                    "taps": taps,
+                    "iri": audit.borrow().report.to_json(),
+                    "reifier_notices": REIFIER_NOTICES.load(std::sync::atomic::Ordering::Relaxed),
+                })
+                .to_string(),
+            )
+        }
+        CallerEvent::Restore(Stage::Chunked, s) => {
+            let v: serde_json::Value = serde_json::from_str(s).ok()?;
+            rec.statements_read.set(v["statements_read"].as_u64()?);
+            for (t, j) in rec.taps.iter().zip(v["taps"].as_array()?) {
+                t.bytes.set(j["bytes"].as_u64()?);
+                t.gzip.set(j["gzip"].as_bool()?);
+                *t.fixed.borrow_mut() = j["blake3"].as_str().map(str::to_string);
+            }
+            audit.borrow_mut().report = rete_core::IriReport::from_json(&v["iri"])?;
+            REIFIER_NOTICES.store(
+                v["reifier_notices"].as_u64().unwrap_or(0) as _,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            None
+        }
+        CallerEvent::Snapshot(Stage::Card) => Some(
+            serde_json::json!({
+                "info": serde_json::to_value(&*info.borrow()).ok()?,
+                "meta_len": outcome.meta_len.get(),
+                "failed": outcome.failed.borrow().clone(),
+            })
+            .to_string(),
+        ),
+        CallerEvent::Restore(Stage::Card, s) => {
+            let v: serde_json::Value = serde_json::from_str(s).ok()?;
+            *info.borrow_mut() = serde_json::from_value(v["info"].clone()).ok()?;
+            outcome.meta_len.set(v["meta_len"].as_u64()? as usize);
+            *outcome.failed.borrow_mut() = v["failed"].as_str().map(str::to_string);
+            None
+        }
+        _ => None,
+    }
 }
 
 /// What the card hook of a memory-bounded build leaves for the caller.
@@ -1351,7 +1962,7 @@ pub(crate) fn full_card_hook(
     Box::new(move |image, stats| {
         let mut info = info.borrow_mut();
         info.params.codec =
-            Some(buildinfo::codec_name(rete_core::file::writer_codec()).to_string());
+            Some(buildinfo::codec_name(rete_core::file::writer_dict_codec()).to_string());
         info.counts = Some(buildinfo::counts(
             stats,
             rec.statements_read.get(),
@@ -1465,8 +2076,13 @@ pub(crate) fn finish_full_card(
 /// `--label-index` writes no section when no subject of the graphs it reads has
 /// a label. Say so after the build, and name the scope when the file has named
 /// graphs that the index did not read.
-fn warn_if_no_label_index(output: &str, sections: BuildSections, stats: &ingest::BuildStats) {
-    if !sections.label_index {
+fn warn_if_no_label_index(
+    output: &str,
+    label_index: bool,
+    label_index_named: bool,
+    stats: &ingest::BuildStats,
+) {
+    if !label_index {
         return;
     }
     let Ok(rete) = super::range_source::open_local_query(output) else {
@@ -1475,7 +2091,7 @@ fn warn_if_no_label_index(output: &str, sections: BuildSections, stats: &ingest:
     if rete.has_label_index() {
         return;
     }
-    if !sections.label_index_named && stats.named_graphs > 0 {
+    if !label_index_named && stats.named_graphs > 0 {
         eprintln!(
             "warning: --label-index wrote no label index: no subject of the default graph has a \
              label, and the index reads the default graph only. The file has {} named graph(s): \
@@ -1526,7 +2142,6 @@ pub(crate) fn repyramid(
     let bytes = std::fs::read(input)?;
     if let Some(tap) = rec.taps.first() {
         tap.bytes.set(bytes.len() as u64);
-        tap.hasher.borrow_mut().update(&bytes);
     }
     let rete = rete_core::Rete::open(&bytes)?;
     // Rebuilding must not silently CHANGE what the file carries: a three-
@@ -1535,6 +2150,10 @@ pub(crate) fn repyramid(
     // `--no-pyramid` — it re-assembles an existing file, it does not re-decide
     // how it was built. Rebuild from source to change the set.
     let perms = rete.header().perms;
+    rete_core::write_opts::set_shapes(rete.shape_order().map(|_| {
+        rete_core::write_opts::ShapeOpts::default()
+            .with_omit_spo(perms == rete_core::PermSet::POS_OSP)
+    }));
     // The named-graph layout is the same kind of fact: a quad-index input
     // stays a quad-index file.
     let graphs = if rete.header().has_quad_index() || !super::v06::writes_legacy() {
@@ -1552,11 +2171,43 @@ pub(crate) fn repyramid(
     // The same rule for the label index: kept when the input has one, added
     // with `--label-index`, over the graphs the input's index read. The
     // SCHEMA section is always written, as by `build`.
+    // And stored files stay stored: an input with a blob section keeps one, at
+    // the threshold its build record names (the default when it names none).
+    let blobs = rete.dictionary().blobs().map(|_| {
+        rete_core::file::read_build_info(&bytes)
+            .ok()
+            .flatten()
+            .and_then(|b| buildinfo::BuildInfo::from_json_bytes(&b).ok())
+            .and_then(|i| i.params.blobs)
+            .map_or(rete_core::blob::DEFAULT_MIN, |n| n as usize)
+    });
+    // A sealed input is rebuilt from its values, so it needs its key: the values
+    // are read back, and sealed again under the same key into the same slot.
+    let seal = super::seal::plan_of_file(&rete, input, "repyramid")?;
+    // The input is hashed once the build knows whether it seals: keyed if so.
+    if let Some(k) = seal.as_ref().and_then(|p| p.first_key()) {
+        rec.key_inputs(k);
+    }
+    if let Some(tap) = rec.taps.first() {
+        tap.hasher.borrow_mut().update(&bytes);
+    }
     let sections = BuildSections {
         label_index: label_index || rete.has_label_index(),
         label_index_named: rete.has_label_index() && buildinfo::label_index_covers_named(input),
         schema: true,
         derive_iris: true,
+        blobs,
+        // One plan per command, kept for the life of the process.
+        seal: seal.map(|p| &*Box::leak(Box::new(p))),
+        spatial_index: false,
+        vector_index: None,
+        blobs_dir: None,
+        csr: rete
+            .paged_csr()
+            .map(|p| rete_core::csr_section::CsrBuildOpts {
+                reverse: p.has_reverse(),
+                ..Default::default()
+            }),
     };
     // The decoded graph owns its sections, so the raw file image is done — free
     // it before building so the (large) assembly has the headroom.
@@ -1593,7 +2244,7 @@ pub(crate) fn repyramid(
         graphs,
     );
     let (out_bytes, stats) =
-        ingest::assemble_dataset_opts(quads, &opts, |stats, quads| match curated {
+        ingest::assemble_dataset_checked(quads, &opts, |stats, quads| match curated {
             Some(curated) => {
                 let card = card::derive_card(
                     quads,
@@ -1608,7 +2259,8 @@ pub(crate) fn repyramid(
                 })
             }
             None => rete_core::ingest::DeferredMetadata::none(),
-        });
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let out_bytes = super::v06::finish(out_bytes)?;
     let len = {
         let flags = RecordFlags {
@@ -2040,6 +2692,7 @@ mod tests {
                 None,
                 BuildSections::default(),
                 None,
+                ResumeArgs::default(),
                 true,
             )
             .unwrap();
@@ -2152,10 +2805,17 @@ mod tests {
         std::fs::write(&inp, nq).unwrap();
         let input = [inp.to_str().unwrap().to_string()];
         let none: [&str; 0] = [];
+        let excluding =
+            TextIndexScope::from_options(rete_core::TextIndexGraphs::All, none, ["http://x/desc"])
+                .unwrap();
         let scopes = [
             TextIndexScope::default(),
-            TextIndexScope::from_options(rete_core::TextIndexGraphs::All, none, ["http://x/desc"])
-                .unwrap(),
+            excluding.clone(),
+            TextIndexScope::default()
+                .with_positions(true)
+                .with_fold_accents(true),
+            TextIndexScope::default().words(),
+            excluding.words(),
         ];
         let section = |b: &[u8]| -> (Vec<u8>, bool) {
             if rete_core::v06::open::is_v06(b) {
@@ -2163,8 +2823,13 @@ mod tests {
                 use rete_core::v06::{kind, tag, P_TEXT_PARTIAL};
                 let (h, root) =
                     rete_core::v06::open::read_front(&rete_core::SliceReader::new(b)).unwrap();
-                let mut out = root.unit(tag::TEXT).unwrap().to_vec();
-                for k in [kind::TEXT_LEAVES, kind::TEXT_DATA] {
+                let (t, ks) = if root.unit(tag::TEXT2).is_some() {
+                    (tag::TEXT2, [kind::TEXT2_LEAVES, kind::TEXT2_DATA])
+                } else {
+                    (tag::TEXT, [kind::TEXT_LEAVES, kind::TEXT_DATA])
+                };
+                let mut out = root.unit(t).unwrap().to_vec();
+                for k in ks {
                     let r = root.section(k).unwrap().abs(&h).unwrap();
                     out.extend_from_slice(&b[r.offset as usize..(r.offset + r.len) as usize]);
                 }
@@ -2174,7 +2839,7 @@ mod tests {
             let off = h.text_index_offset as usize;
             (
                 b[off..off + h.text_index_len as usize].to_vec(),
-                h.text_index_partial,
+                h.text_index_partial || h.text_index_v2,
             )
         };
         for scope in scopes {
@@ -2223,6 +2888,7 @@ mod tests {
                 None,
                 BuildSections::default(),
                 None,
+                ResumeArgs::default(),
                 false,
             )
             .unwrap();
@@ -2232,7 +2898,10 @@ mod tests {
             let (ext_sec, ext_partial) = section(&ext_bytes);
             assert!(!ram_sec.is_empty());
             assert_eq!(ext_sec, ram_sec, "{scope:?}: TEXT_INDEX sections differ");
-            assert_eq!(ext_partial, scope.restricts_predicates());
+            assert_eq!(
+                ext_partial,
+                scope.restricts_predicates() && !scope.is_postings()
+            );
             assert_eq!(ram_partial, ext_partial);
 
             // The carded external build records the scope it was given.
@@ -2241,7 +2910,8 @@ mod tests {
             )
             .unwrap();
             assert!(info.params.text_index);
-            if scope.is_default() {
+            if scope.graphs == rete_core::TextIndexGraphs::Default && !scope.restricts_predicates()
+            {
                 assert_eq!(info.params.text_index_graphs, None);
                 assert!(info.params.text_index_exclude.is_empty());
             } else {

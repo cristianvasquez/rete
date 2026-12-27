@@ -46,6 +46,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
+use super::num::Number;
 use super::Op;
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -202,6 +203,15 @@ pub(crate) fn numeric(token: &str) -> Option<f64> {
     }
 }
 
+/// The numeric value of a term with its XSD type, for exact arithmetic and
+/// SUM / AVG: as [`numeric`], but an integer beyond an `i128` has none.
+pub(crate) fn number(token: &str) -> Option<Number> {
+    match classify(token) {
+        Class::Num(n) => n.number(),
+        _ => None,
+    }
+}
+
 /// Is `token` a NaN `xsd:double` / `xsd:float` — the one term not equal to
 /// itself?
 fn is_nan(token: &str) -> bool {
@@ -255,6 +265,31 @@ pub(crate) fn compare_classified(op: Op, a: &str, ca: &Class, b: &str, cb: &Clas
     }
 }
 
+/// Part-by-part equality of two triple-term tokens: `false` as soon as a pair of
+/// parts is unequal, a type error when a pair cannot be compared and none is
+/// unequal.
+fn triple_equals(a: &str, b: &str) -> Option<bool> {
+    let (Some((s1, p1, o1)), Some((s2, p2, o2))) = (
+        crate::ingest::quoted_triple_parts(a),
+        crate::ingest::quoted_triple_parts(b),
+    ) else {
+        return Some(false);
+    };
+    let mut error = false;
+    for (x, y) in [(&s1, &s2), (&p1, &p2), (&o1, &o2)] {
+        match equals(x, &classify(x), y, &classify(y)) {
+            Some(true) => {}
+            Some(false) => return Some(false),
+            None => error = true,
+        }
+    }
+    if error {
+        None
+    } else {
+        Some(true)
+    }
+}
+
 /// RDFterm-equal with the §17.3 value comparisons: `Some(bool)`, or `None` for
 /// a type error (two different literals that cannot be compared).
 fn equals(a: &str, ca: &Class, b: &str, cb: &Class) -> Option<bool> {
@@ -263,10 +298,11 @@ fn equals(a: &str, ca: &Class, b: &str, cb: &Class) -> Option<bool> {
         return Some(!matches!(ca, Num(n) if n.to_f64().is_nan()));
     }
     Some(match (ca, cb) {
+        // Two triple terms are equal when their parts are (SPARQL 1.2): the
+        // object `123` equals `123.0` there as it does outside one.
+        (Triple, Triple) => return triple_equals(a, b),
         // Not the same token, and IRIs / blank nodes are equal only to
-        // themselves. (A quoted triple whose object is an equal-valued but
-        // differently spelled literal is reported unequal: rete keeps the
-        // canonical token, so a triple is identified by it.)
+        // themselves.
         (Iri | Blank | Triple, _) | (_, Iri | Blank | Triple) => false,
         (Lang, Lang) => lexical(a) == lexical(b) && tag(a).eq_ignore_ascii_case(tag(b)),
         (Lang, _) | (_, Lang) => false,
@@ -461,6 +497,9 @@ pub(crate) struct Num {
     /// digits fit an `i128` (compared exactly, so two 20-digit identifiers one
     /// apart are not equal).
     exact: Option<(i128, u32)>,
+    /// `xsd:decimal` with more digits than `exact` holds: the value rounded to
+    /// what a [`Number`] keeps, for arithmetic (comparisons use `f`).
+    rounded: Option<(i128, u32)>,
 }
 
 impl Num {
@@ -470,6 +509,96 @@ impl Num {
             f,
             f32v: f as f32,
             exact: None,
+            rounded: None,
+        }
+    }
+
+    pub(crate) fn from_int(m: i128) -> Num {
+        let f = m as f64;
+        Num {
+            kind: NumKind::Integer,
+            f,
+            f32v: f as f32,
+            exact: Some((m, 0)),
+            rounded: None,
+        }
+    }
+
+    pub(crate) fn from_decimal(m: i128, scale: u8) -> Num {
+        let s = u32::from(scale);
+        let f = decimal_to_f64(m, scale);
+        Num {
+            kind: NumKind::Decimal,
+            f,
+            f32v: f as f32,
+            exact: Some((m, s)),
+            rounded: None,
+        }
+    }
+
+    pub(crate) fn from_float32(v: f32) -> Num {
+        let f = f64::from(v);
+        Num {
+            kind: NumKind::Float,
+            f,
+            f32v: v,
+            exact: None,
+            rounded: None,
+        }
+    }
+
+    pub(crate) fn from_float64(v: f64) -> Num {
+        Self::double(v)
+    }
+
+    /// Extract lossless physical representation components for [`crate::typed_values`]:
+    /// `0` = int (`exact`), `1` = decimal (`exact`), `2` = float32, `3` = float64.
+    pub(crate) fn physical_parts(&self) -> Option<(u8, i128, u8, f64, f32)> {
+        match self.kind {
+            NumKind::Integer => {
+                let (m, _) = self.exact?;
+                Some((0, m, 0, self.f, self.f32v))
+            }
+            NumKind::Decimal => {
+                let (m, s) = self.exact?;
+                if s > 38 {
+                    return None;
+                }
+                Some((1, m, s as u8, self.f, self.f32v))
+            }
+            NumKind::Float => {
+                if self.f.is_infinite() != self.f32v.is_infinite() {
+                    return None;
+                }
+                Some((2, 0, 0, f64::from(self.f32v), self.f32v))
+            }
+            NumKind::Double => Some((3, 0, 0, self.f, self.f32v)),
+        }
+    }
+
+    pub(crate) fn is_float32(&self) -> bool {
+        self.kind == NumKind::Float
+    }
+
+    pub(crate) fn double_val(&self) -> f64 {
+        self.as_double()
+    }
+
+    pub(crate) fn float_val(&self) -> f32 {
+        self.as_float()
+    }
+
+    /// The value as an arithmetic [`Number`] of its own type, or `None` for an
+    /// integer beyond an `i128`.
+    pub(crate) fn number(&self) -> Option<Number> {
+        match self.kind {
+            NumKind::Integer => self.exact.map(|(m, _)| Number::Int(m)),
+            NumKind::Decimal => self
+                .exact
+                .or(self.rounded)
+                .map(|(m, s)| Number::decimal(m, s)),
+            NumKind::Float => Some(Number::Float(self.f32v)),
+            NumKind::Double => Some(Number::Double(self.f)),
         }
     }
 
@@ -485,6 +614,7 @@ impl Num {
             f,
             f32v,
             exact: None,
+            rounded: None,
         })
     }
 
@@ -514,11 +644,19 @@ impl Num {
         }
         let exact = mant.map(|m| (if neg { -m } else { m }, frac.len() as u32));
         let f = lex.parse::<f64>().ok()?;
+        let rounded = match (exact, kind) {
+            (None, NumKind::Decimal) => match super::num::parse_decimal(lex) {
+                Some(Number::Dec(m, s)) => Some((m, s)),
+                _ => None,
+            },
+            _ => None,
+        };
         Some(Num {
             kind,
             f,
             f32v: f as f32,
             exact,
+            rounded,
         })
     }
 
@@ -544,7 +682,7 @@ impl Num {
 
     /// XPath numeric comparison with type promotion (integer ⊂ decimal ⊂
     /// float ⊂ double); `None` when a NaN makes the pair unordered.
-    fn cmp(&self, other: &Num) -> Option<Ordering> {
+    pub(crate) fn cmp(&self, other: &Num) -> Option<Ordering> {
         use NumKind::*;
         match (self.kind, other.kind) {
             (Double, _) | (_, Double) => self.as_double().partial_cmp(&other.as_double()),
@@ -558,30 +696,89 @@ impl Num {
 
     /// The ORDER BY order: by value as a double (`-0` = `0`), a NaN after
     /// every number. Total, unlike [`Num::cmp`].
-    fn order(&self, other: &Num) -> Ordering {
+    pub(crate) fn order(&self, other: &Num) -> Ordering {
+        // Two integers / decimals order by their exact values (two integers
+        // above 2^53 one apart are not a tie).
+        if let (Some(x), Some(y)) = (self.exact, other.exact) {
+            if let Some(o) = exact_cmp(x, y) {
+                return o;
+            }
+        }
         let key = |n: &Num| {
             let d = n.as_double();
             (d.is_nan(), if d == 0.0 { 0.0 } else { d })
         };
         let ((nan_a, a), (nan_b, b)) = (key(self), key(other));
-        nan_a.cmp(&nan_b).then_with(|| {
-            if nan_a {
-                Ordering::Equal
-            } else {
-                a.total_cmp(&b)
-            }
-        })
+        nan_a
+            .cmp(&nan_b)
+            .then_with(|| {
+                if nan_a {
+                    Ordering::Equal
+                } else {
+                    a.total_cmp(&b)
+                }
+            })
+            // Equal as doubles, one of them an integer or decimal: the exact
+            // value against the double's, so the order stays transitive
+            // across the two kinds (`2^53 + 1` is above the double `2^53`).
+            .then_with(|| match (self.exact, other.exact) {
+                (Some(e), None) => exact_vs_double(e, other.as_double()),
+                (None, Some(e)) => exact_vs_double(e, self.as_double()).reverse(),
+                _ => Ordering::Equal,
+            })
     }
 }
 
-/// Compare `m1 / 10^s1` with `m2 / 10^s2` exactly; `None` on overflow.
-fn exact_cmp((m1, s1): (i128, u32), (m2, s2): (i128, u32)) -> Option<Ordering> {
-    let scale = |m: i128, by: u32| 10i128.checked_pow(by).and_then(|p| m.checked_mul(p));
-    Some(if s1 >= s2 {
-        m1.cmp(&scale(m2, s1 - s2)?)
+/// An exact value against a double it ties with as a double: exact for a whole
+/// double (below an `i128`), the exact value first for a fractional one.
+fn exact_vs_double(e: (i128, u32), d: f64) -> Ordering {
+    if d.is_finite() && d.fract() == 0.0 && d.abs() < 1.7e38 {
+        exact_cmp(e, (d as i128, 0)).unwrap_or(Ordering::Less)
     } else {
-        scale(m1, s2 - s1)?.cmp(&m2)
-    })
+        Ordering::Less
+    }
+}
+
+/// Exact IEEE-754 `f64` value of `m / 10^scale` (`scale <= 38`), matching
+/// `str::parse::<f64>()` bit-for-bit.
+fn decimal_to_f64(m: i128, scale: u8) -> f64 {
+    use super::num::P10;
+    if m == 0 {
+        return 0.0;
+    }
+    if scale == 0 && m.unsigned_abs() < (1u128 << 53) {
+        return m as f64;
+    }
+    // Clinger (1990): when |m| < 2^53 and 10^scale <= 10^22, both operands are
+    // exact in IEEE-754 f64 so hardware `fdiv` rounds once to nearest-even.
+    if scale <= 22 && m.unsigned_abs() < (1u128 << 53) {
+        return (m as f64) / (P10[scale as usize] as f64);
+    }
+    let s = super::num::Number::Dec(m, u32::from(scale)).lexical();
+    s.parse::<f64>().unwrap_or(m as f64)
+}
+
+/// Compare `m1 / 10^s1` with `m2 / 10^s2` exactly, for scales up to 38; `None`
+/// beyond (the caller compares as doubles).
+pub(crate) fn exact_cmp((m1, s1): (i128, u32), (m2, s2): (i128, u32)) -> Option<Ordering> {
+    use super::num::P10;
+    if s1 > 38 || s2 > 38 {
+        return None;
+    }
+    let by_sign = m1.signum().cmp(&m2.signum());
+    if by_sign != Ordering::Equal || m1 == 0 {
+        return Some(by_sign);
+    }
+    let (a, b) = (m1.unsigned_abs(), m2.unsigned_abs());
+    let (i1, i2) = (a / P10[s1 as usize], b / P10[s2 as usize]);
+    let mag = i1.cmp(&i2).then_with(|| {
+        // Equal integer parts: the fractions, to a common scale (below 10^38).
+        let top = s1.max(s2);
+        let f1 = (a % P10[s1 as usize]) * P10[(top - s1) as usize];
+        let f2 = (b % P10[s2 as usize]) * P10[(top - s2) as usize];
+        f1.cmp(&f2)
+    });
+    Some(if m1 < 0 { mag.reverse() } else { mag })
 }
 
 /// An `xsd:double` / `xsd:float` lexical form (XSD 1.1:
@@ -644,6 +841,33 @@ pub(crate) struct Temporal {
 }
 
 impl Temporal {
+    pub(crate) fn from_epoch_micros(is_date: bool, micros: i64, zoned: bool) -> Temporal {
+        Temporal {
+            kind: if is_date {
+                TKind::Date
+            } else {
+                TKind::DateTime
+            },
+            value: i128::from(micros) * 1_000_000_000_000,
+            zoned,
+        }
+    }
+
+    /// If this temporal value is an `xsd:date` or `xsd:dateTime`/`xsd:dateTimeStamp`
+    /// with microsecond-exact resolution fitting in `i64`, return `(is_date, micros, zoned)`.
+    pub(crate) fn epoch_micros_parts(&self) -> Option<(bool, i64, bool)> {
+        let is_date = match self.kind {
+            TKind::Date => true,
+            TKind::DateTime => false,
+            _ => return None,
+        };
+        if self.value % 1_000_000_000_000 != 0 {
+            return None;
+        }
+        let micros = i64::try_from(self.value / 1_000_000_000_000).ok()?;
+        Some((is_date, micros, self.zoned))
+    }
+
     fn parse(lex: &str, kind: TKind) -> Option<Temporal> {
         let (rest, tz) = split_timezone(lex)?;
         // XSD's reference values for the partial types: a leap year (1972) so
@@ -695,7 +919,7 @@ impl Temporal {
     /// `open-world/date-2` requires of `"2006-08-23Z"^^xsd:date !=
     /// "2006-08-23"^^xsd:date` (Oxigraph answers false). Further apart they
     /// are certainly unequal.
-    fn equals(&self, other: &Temporal) -> Option<bool> {
+    pub(crate) fn equals(&self, other: &Temporal) -> Option<bool> {
         if self.kind != other.kind {
             return Some(false);
         }
@@ -708,7 +932,7 @@ impl Temporal {
 
     /// The XSD partial order: a zoned and an unzoned value are ordered only
     /// when they are more than 14 hours apart.
-    fn partial_cmp(&self, other: &Temporal) -> Option<Ordering> {
+    pub(crate) fn partial_cmp(&self, other: &Temporal) -> Option<Ordering> {
         if self.kind != other.kind {
             return None;
         }
@@ -725,13 +949,13 @@ impl Temporal {
     /// The ORDER BY order: by kind, then on the time line (an unzoned value
     /// read as UTC), then unzoned first. Total, and it agrees with
     /// [`Temporal::partial_cmp`] wherever that is determinate.
-    fn order(&self, other: &Temporal) -> Ordering {
+    pub(crate) fn order(&self, other: &Temporal) -> Ordering {
         (self.kind as u8, self.value, self.zoned).cmp(&(other.kind as u8, other.value, other.zoned))
     }
 }
 
 /// Split a trailing `Z` / `±hh:mm` timezone off (minutes east of UTC).
-fn split_timezone(lex: &str) -> Option<(&str, Option<i32>)> {
+pub(crate) fn split_timezone(lex: &str) -> Option<(&str, Option<i32>)> {
     if let Some(rest) = lex.strip_suffix('Z') {
         return Some((rest, Some(0)));
     }

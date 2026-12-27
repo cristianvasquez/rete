@@ -55,10 +55,13 @@ release, a nightly dump, a knowledge-base export, one file per tenant or per
 year. You host a file instead of running a triplestore, and people query it
 from a browser tab, a notebook or a shell.
 
-It is not a database. Files are immutable, so a change means a rebuild. If you
-need writes, transactions or an always-on endpoint under load, use a
-triplestore such as [Oxigraph](https://github.com/oxigraph/oxigraph), Jena or
-GraphDB. There is no full OWL/RDFS entailment at query time either: rete
+For local editing, multiple processes can open the same base, commit SPARQL
+updates through a SQLite WAL sidecar, and export a new standalone snapshot.
+Queries read the base lazily with the edits on top; only the edits are held
+in memory.
+[Local editing with the CLI and Rust](crates/rete-cli/README.md#direct-open-local-editing).
+
+For reasoning, rete
 rewrites queries for OWL 2 QL (`--entail`) and can bake RDFS/OWL RL inferences
 into the file at build time (`--materialize`); see
 [reasoning](https://caviri.github.io/rete/docs/reasoning.html).
@@ -132,6 +135,7 @@ All of these run the same engine.
 - **R**: installed from GitHub with `remotes` (needs Rust); not on CRAN ([docs](https://caviri.github.io/rete/docs/r.html)).
 - **DuckDB**: an extension that runs SQL over `.rete` files, local or remote; built from [`clients/duckdb`](clients/duckdb/README.md), no registry release yet ([docs](https://caviri.github.io/rete/docs/duckdb.html)).
 - **Java**: pure JVM with an RDF4J binding, built from [`clients/java`](clients/java/README.md); not on Maven Central yet.
+- **Comunica**: a Comunica engine that sends each subquery on a `.rete` file to rete, built from [`clients/comunica`](clients/comunica/README.md); not on npm yet ([docs](https://caviri.github.io/rete/docs/comunica.html)).
 - **Browser, no install**: the [playground](https://caviri.github.io/rete/docs/playground.html) and a [SPARQL IDE](https://caviri.github.io/rete/docs/yasgui.html) query any `.rete` URL.
 - **Claude Desktop**: download [rete.mcpb](https://github.com/caviri/rete/releases/latest/download/rete.mcpb) and double-click it; the engine runs on your machine ([docs](https://caviri.github.io/rete/docs/agents.html)).
 - **Blender**: an add-on from the [releases page](https://github.com/caviri/rete/releases) that turns query results into 3D scenes ([docs](https://caviri.github.io/rete/docs/blender.html)).
@@ -156,6 +160,10 @@ The marketplace has a second plugin, [semantic-site](plugins/semantic-site/),
 which does not need rete: it builds a static website from CSV, JSON, JSON-LD
 or N-Triples where every page is also JSON-LD, a static JSON API and a set of
 WebMCP tools for agents in the browser (`/plugin install semantic-site@rete`).
+A third, [document2claims](plugins/document2claims/), turns scientific papers into
+graphs of their claims (methods, datasets, every reported result as a row,
+hedges, citations), checked against a strict spec and exported as RDF or a
+`.rete` file (`/plugin install document2claims@rete`).
 
 ## How a file is laid out
 
@@ -183,17 +191,20 @@ indexing, and aggregates stream: counting the 779,399 software records in the
 
 ## Status
 
-rete is pre-1.0, and both the API and the file format can still change. The
-format (byte `0x05`, stable generation 1) has not changed since it was frozen
-in July 2026, but that is a track record, not a promise: until 1.0.0 a release
-may require you to rebuild files you have published, so keep the RDF you built
-them from. See [compatibility](https://caviri.github.io/rete/docs/compatibility.html).
+rete is pre-1.0, and both the API and the file format can still change. Files
+are written as format `0x08`, or `0x09` with `--subject-layout shape`; the
+readers still read `0x05` to `0x07`, and `rete convert` rewrites an older file. Until 1.0.0 a release may require you to
+rebuild files you have published, so keep the RDF you built them from. See
+[compatibility](https://caviri.github.io/rete/docs/compatibility.html).
 
-New in 0.4.0 for people who build files: a label index (`--label-index`) and a
-schema section that no longer depend on the pyramid, `--text-index` in
-memory-bounded builds, an opt-in quad index for named graphs
-(`--named-graphs quad`, which older readers refuse), and `rete recard`, which
-replaces a file's Dataset Card without a rebuild. The
+New in 0.9.0: format `0x09` stores subjects by shape, in columns, with fewer
+index orders, so files come out smaller (opt-in with `--subject-layout shape`;
+0.8 readers refuse such a file). Values can be sealed under one or more keys,
+and a whole file can be encrypted with age and still be read by range
+([sealed values](https://caviri.github.io/rete/docs/sealed.html),
+[encrypted files](https://caviri.github.io/rete/docs/encrypted-files.html)).
+0.9.1 fixes a wrong answer from `FILTER NOT EXISTS`, a `0x09` conversion that
+could write a corrupt file, and slow joins over a remote `0x09` file. The
 [CHANGELOG](CHANGELOG.md) has the rest.
 
 Known limits:
